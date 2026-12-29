@@ -1,8 +1,8 @@
-// Radar3D 0.2: наклон миникарты. GTA SA 2.00, 32 бита
+// Radar3D 0.3: наклон миникарты. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <stdint.h>
 
-MYMOD(my.gtasa.radar3d, Radar3D, 0.2, Me)
+MYMOD(my.gtasa.radar3d, Radar3D, 0.3, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define TILT 0.20f   // сила наклона: 0 - нет, 0.3 - сильный
@@ -85,7 +85,9 @@ ON_MOD_LOAD()
     HOOK("_ZN4CHud9DrawRadarEv", Hud_hook, Hud_orig);
     HOOK("_ZN6CRadar16DrawRadarSectionEiii", Section_hook, Section_orig);
     HOOK("_ZN6CRadar15DrawAreaOnRadarERK5CRectRK5CRGBAb", Area_hook, Area_orig);
-    HOOK("_ZN9CSprite2d11SetVerticesEiPfS0_RK5CRGBA", Verts_hook, Verts_orig);
+    // SetVertices нельзя патчить по началу (там условный выход), поэтому подменяем ссылку на неё
+    uintptr_t base = aml->GetLib("libGTASA.so");
+    if (base) aml->HookPLT((void*)(base + 0x66E654), (void*)Verts_hook, (void**)&Verts_orig);
     HOOK("_ZN6CRadar15DrawRadarSpriteEtffh", Sprite_hook, Sprite_orig);
     HOOK("_ZN6CRadar23DrawRotatingRadarSpriteEP9CSprite2dffff5CRGBA", Rot_hook, Rot_orig);
 }
