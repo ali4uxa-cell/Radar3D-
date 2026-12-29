@@ -1,11 +1,12 @@
-// Radar3D 0.5: наклон миникарты. GTA SA 2.00, 32 бита
+// Radar3D 0.6: наклон миникарты. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <stdint.h>
 
-MYMOD(my.gtasa.radar3d, Radar3D, 0.5, Me)
+MYMOD(my.gtasa.radar3d, Radar3D, 0.6, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
-#define TILT 0.35f   // сила наклона: 0 - нет, 0.45 - очень сильный
+#define TILT 0.30f   // сила наклона: 0 - нет, 0.45 - очень сильный
+#define CELLS 8      // на сколько клеток по стороне дробить радар: больше - ровнее дороги
 
 struct Vec2 { float x, y; };
 
@@ -86,18 +87,79 @@ static void Section_hook(int a, int b, int c) { inPoly = inHud; Section_orig(a, 
 static void (*Area_orig)(const void*, const void*, bool);
 static void Area_hook(const void* rect, const void* col, bool f) { inPoly = inHud; Area_orig(rect, col, f); inPoly = false; }
 
+struct Pt { float x, y, u, v; };
+
 static void (*Verts_orig)(int, float*, float*, const void*);
+typedef void (*Draw_t)(int, void*, int, uint16_t*, int);
+static Draw_t Draw_orig;
+
+// последний кусок карты, который игра приготовила к отрисовке
+static Pt piece[16];
+static int pieceN = 0;
+static uint32_t pieceColor;
+
 static void Verts_hook(int n, float* pos, float* uv, const void* col)
 {
-    Frame f;
-    if (!inPoly || n < 1 || n > 16 || !GetFrame(f)) { Verts_orig(n, pos, uv, col); return; }
-    float p[32];
-    for (int i = 0; i < n; i++) {
-        p[i*2] = pos[i*2];
-        p[i*2+1] = pos[i*2+1];
-        Tilt(f, p[i*2], p[i*2+1]);
+    pieceN = 0;
+    if (inPoly && n >= 3 && n <= 8) {
+        for (int i = 0; i < n; i++) piece[i] = { pos[i*2], pos[i*2+1], uv[i*2], uv[i*2+1] };
+        pieceColor = *(const uint32_t*)col;
+        pieceN = n;
     }
-    Verts_orig(n, p, uv, col);
+    Verts_orig(n, pos, uv, col);
+}
+
+// оставляет часть многоугольника по одну сторону от прямой x = limit (или y = limit)
+static int Slice(const Pt* in, int n, Pt* out, bool byY, float sign, float limit)
+{
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        Pt a = in[i], b = in[(i + 1) % n];
+        float da = sign * ((byY ? a.y : a.x) - limit);
+        float db = sign * ((byY ? b.y : b.x) - limit);
+        if (da >= 0) out[m++] = a;
+        if ((da >= 0) != (db >= 0)) {
+            float k = da / (da - db);
+            out[m++] = { a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k,
+                         a.u + (b.u - a.u) * k, a.v + (b.v - a.v) * k };
+        }
+    }
+    return m;
+}
+
+static void Draw_hook(int type, void* verts, int n, uint16_t* idx, int ni)
+{
+    Frame f;
+    if (!inPoly || pieceN == 0 || n != pieceN || !GetFrame(f)) { Draw_orig(type, verts, n, idx, ni); return; }
+    pieceN = 0;
+
+    float w = 2 * f.rx / CELLS, h = 2 * f.ry / CELLS;
+    for (int i = 0; i < CELLS; i++)
+        for (int j = 0; j < CELLS; j++) {
+            float x0 = f.cx - f.rx + i * w, y0 = f.cy - f.ry + j * h;
+            Pt a[16], b[16];
+            int m = Slice(piece, n, a, false,  1, x0);
+            m = Slice(a, m, b, false, -1, x0 + w);
+            m = Slice(b, m, a, true,   1, y0);
+            m = Slice(a, m, b, true,  -1, y0 + h);
+            if (m < 3 || m > 12) continue;
+
+            float pos[24], uv[24];
+            for (int k = 0; k < m; k++) {
+                pos[k*2] = b[k].x; pos[k*2+1] = b[k].y;
+                Tilt(f, pos[k*2], pos[k*2+1]);
+                uv[k*2] = b[k].u; uv[k*2+1] = b[k].v;
+            }
+            uint16_t ind[36];
+            int c = 0;
+            if (type == 5) {                       // веер
+                for (int k = 0; k < m; k++) ind[c++] = k;
+            } else {                               // список треугольников
+                for (int k = 2; k < m; k++) { ind[c++] = 0; ind[c++] = k - 1; ind[c++] = k; }
+            }
+            Verts_orig(m, pos, uv, &pieceColor);   // вершины записывает сама игра
+            Draw_orig(type, verts, m, ind, c);
+        }
 }
 
 // значки и стрелка игрока
@@ -142,6 +204,7 @@ ON_MOD_LOAD()
     // SetVertices не патчим, а подменяем ссылку на неё
     uintptr_t base = aml->GetLib("libGTASA.so");
     if (base) aml->HookPLT((void*)(base + 0x66E654), (void*)Verts_hook, (void**)&Verts_orig);
+    if (base) aml->HookPLT((void*)(base + 0x67053C), (void*)Draw_hook, (void**)&Draw_orig);
     HOOK("_ZN6CRadar15DrawRadarSpriteEtffh", Sprite_hook, Sprite_orig);
     HOOK("_ZN6CRadar23DrawRotatingRadarSpriteEP9CSprite2dffff5CRGBA", Rot_hook, Rot_orig);
 }
