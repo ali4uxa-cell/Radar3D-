@@ -1,12 +1,11 @@
-// Radar3D 0.4: наклон миникарты. GTA SA 2.00, 32 бита
+// Radar3D 0.5: наклон миникарты. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <stdint.h>
 
-MYMOD(my.gtasa.radar3d, Radar3D, 0.4, Me)
+MYMOD(my.gtasa.radar3d, Radar3D, 0.5, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define TILT 0.35f   // сила наклона: 0 - нет, 0.45 - очень сильный
-#define CUTS 6       // на сколько частей дробить кусок карты, чтобы дороги не ломались
 
 struct Vec2 { float x, y; };
 
@@ -15,8 +14,6 @@ static void (*ToScreen)(Vec2*, const Vec2*);
 
 static bool inHud = false;    // сейчас рисуется радар на экране (не карта в меню)
 static bool inPoly = false;   // сейчас рисуется кусок карты
-
-struct Vert { float x, y, z, rhw; uint32_t color; float u, v; };   // так вершину хранит игра
 
 struct Frame { float cx, cy, rx, ry; };   // центр и половина размера радара на экране
 
@@ -40,24 +37,44 @@ static void Tilt(const Frame& f, float& x, float& y)
     y = f.cy + v * (1.0f + TILT) / d * f.ry;
 }
 
-// отрезает от многоугольника всё, что вышло за одну сторону рамки
-static int Cut(const Vert* in, int n, Vert* out, bool byY, float sign, float limit)
+// отрезает часть куска карты по прямой a*x + b*y + c >= 0 (координаты радара)
+static int Cut(const Vec2* in, int n, Vec2* out, float a, float b, float c)
 {
     int m = 0;
     for (int i = 0; i < n; i++) {
-        const Vert &a = in[i], &b = in[(i + 1) % n];
-        float da = limit - sign * (byY ? a.y : a.x);
-        float db = limit - sign * (byY ? b.y : b.x);
-        if (da >= 0) out[m++] = a;
-        if ((da >= 0) != (db >= 0)) {
-            float k = da / (da - db);
-            Vert p = a;
-            p.x += (b.x - a.x) * k; p.y += (b.y - a.y) * k;
-            p.u += (b.u - a.u) * k; p.v += (b.v - a.v) * k;
-            out[m++] = p;
+        Vec2 p = in[i], q = in[(i + 1) % n];
+        float dp = a * p.x + b * p.y + c, dq = a * q.x + b * q.y + c;
+        if (dp >= 0) out[m++] = p;
+        if ((dp >= 0) != (dq >= 0)) {
+            float k = dp / (dp - dq);
+            out[m].x = p.x + (q.x - p.x) * k;
+            out[m].y = p.y + (q.y - p.y) * k;
+            m++;
         }
     }
     return m;
+}
+
+// Заранее обрезаем кусок так, чтобы после наклона он точно попал в рамку.
+// Координаты текстуры игра посчитает сама уже по обрезанным точкам.
+static int (*Clip_orig)(Vec2*, const Vec2*);
+static int Clip_hook(Vec2* out, const Vec2* in)
+{
+    int n = Clip_orig(out, in);
+    if (!inPoly || n < 3 || n > 8) return n;
+    Vec2 a[16], b[16];
+    int m = Cut(out, n, a, -(1.0f + TILT), TILT, 1.0f);      // правый край
+    m = Cut(a, m, b, 1.0f + TILT, TILT, 1.0f);               // левый край
+    m = Cut(b, m, a, 0.0f, 1.0f, 1.0f / (1.0f + 2 * TILT));  // нижний край
+    int k = 0;                       // убираем совпавшие соседние точки
+    for (int i = 0; i < m; i++) {
+        Vec2 q = a[(i + 1) % m];
+        float dx = a[i].x - q.x, dy = a[i].y - q.y;
+        if (dx*dx + dy*dy > 1e-10f) a[k++] = a[i];
+    }
+    if (k < 3 || k > 8) return 0;    // игра ждёт не больше 8 точек
+    for (int i = 0; i < k; i++) out[i] = a[i];
+    return k;
 }
 
 static void (*Hud_orig)();
@@ -69,50 +86,18 @@ static void Section_hook(int a, int b, int c) { inPoly = inHud; Section_orig(a, 
 static void (*Area_orig)(const void*, const void*, bool);
 static void Area_hook(const void* rect, const void* col, bool f) { inPoly = inHud; Area_orig(rect, col, f); inPoly = false; }
 
-typedef void (*Draw_t)(int, Vert*, int, uint16_t*, int);
-static Draw_t Draw_orig;
-
-static Vert Mix(const Vert& a, const Vert& b, const Vert& c, float i, float j)
-{
-    Vert p = a;
-    p.x += (b.x - a.x) * i + (c.x - a.x) * j;
-    p.y += (b.y - a.y) * i + (c.y - a.y) * j;
-    p.u += (b.u - a.u) * i + (c.u - a.u) * j;
-    p.v += (b.v - a.v) * i + (c.v - a.v) * j;
-    return p;
-}
-
-static void Draw_hook(int type, Vert* v, int n, uint16_t* idx, int ni)
+static void (*Verts_orig)(int, float*, float*, const void*);
+static void Verts_hook(int n, float* pos, float* uv, const void* col)
 {
     Frame f;
-    if (!inPoly || n < 3 || n > 16 || !GetFrame(f)) { Draw_orig(type, v, n, idx, ni); return; }
-
-    static Vert out[CUTS * CUTS * 8];
-    static uint16_t ind[CUTS * CUTS * 18];
-    for (int t = 1; t + 1 < n; t++) {          // кусок карты - веер треугольников
-        int nv = 0, nind = 0;
-        for (int i = 0; i < CUTS; i++)
-            for (int j = 0; i + j < CUTS; j++)
-                for (int half = 0; half < 2; half++) {
-                    if (half && i + j + 1 >= CUTS) break;
-                    const float s = 1.0f / CUTS;
-                    Vert poly[12], tmp[12];
-                    poly[0] = Mix(v[0], v[t], v[t+1], (i + half) * s, j * s);
-                    poly[1] = Mix(v[0], v[t], v[t+1], (i + 1) * s, (j + half) * s);
-                    poly[2] = Mix(v[0], v[t], v[t+1], i * s, (j + 1) * s);
-                    for (int k = 0; k < 3; k++) Tilt(f, poly[k].x, poly[k].y);
-                    int m = Cut(poly, 3, tmp, false,  1.0f,   f.cx + f.rx);
-                    m = Cut(tmp, m, poly, false, -1.0f, -(f.cx - f.rx));
-                    m = Cut(poly, m, tmp, true,   1.0f,   f.cy + f.ry);
-                    m = Cut(tmp, m, poly, true,  -1.0f, -(f.cy - f.ry));
-                    if (m < 3 || nv + m > CUTS * CUTS * 8) continue;
-                    for (int k = 2; k < m; k++) {
-                        ind[nind++] = nv; ind[nind++] = nv + k - 1; ind[nind++] = nv + k;
-                    }
-                    for (int k = 0; k < m; k++) out[nv++] = poly[k];
-                }
-        if (nind) Draw_orig(3, out, nv, ind, nind);   // 3 = список треугольников
+    if (!inPoly || n < 1 || n > 16 || !GetFrame(f)) { Verts_orig(n, pos, uv, col); return; }
+    float p[32];
+    for (int i = 0; i < n; i++) {
+        p[i*2] = pos[i*2];
+        p[i*2+1] = pos[i*2+1];
+        Tilt(f, p[i*2], p[i*2+1]);
     }
+    Verts_orig(n, p, uv, col);
 }
 
 // значки и стрелка игрока
@@ -153,9 +138,10 @@ ON_MOD_LOAD()
     HOOK("_ZN4CHud9DrawRadarEv", Hud_hook, Hud_orig);
     HOOK("_ZN6CRadar16DrawRadarSectionEiii", Section_hook, Section_orig);
     HOOK("_ZN6CRadar15DrawAreaOnRadarERK5CRectRK5CRGBAb", Area_hook, Area_orig);
-    // отрисовку треугольников перехватываем подменой ссылки на неё, код игры не патчим
+    HOOK("_ZN6CRadar13ClipRadarPolyEP9CVector2DPKS0_", Clip_hook, Clip_orig);
+    // SetVertices не патчим, а подменяем ссылку на неё
     uintptr_t base = aml->GetLib("libGTASA.so");
-    if (base) aml->HookPLT((void*)(base + 0x67053C), (void*)Draw_hook, (void**)&Draw_orig);
+    if (base) aml->HookPLT((void*)(base + 0x66E654), (void*)Verts_hook, (void**)&Verts_orig);
     HOOK("_ZN6CRadar15DrawRadarSpriteEtffh", Sprite_hook, Sprite_orig);
     HOOK("_ZN6CRadar23DrawRotatingRadarSpriteEP9CSprite2dffff5CRGBA", Rot_hook, Rot_orig);
 }
