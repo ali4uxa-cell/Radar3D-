@@ -1,8 +1,8 @@
-// Radar3D 1.0: наклон миникарты. GTA SA 2.00, 32 бита
+// Radar3D 1.1: наклон миникарты. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <stdint.h>
 
-MYMOD(my.gtasa.radar3d, Radar3D, 1.0, Me)
+MYMOD(my.gtasa.radar3d, Radar3D, 1.1, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.40f   // наклон, когда стоим: 0 - нет
@@ -264,20 +264,6 @@ static void Rect_hook(void* s, const Rect* in, const uint32_t* col)
     Rect_orig(s, &r, col);
 }
 
-// круглая маска, которая обрезает карту: сплющиваем вместе с радаром
-static void (*Mask_orig)(int, float*, float);
-static void Mask_hook(int n, float* pos, float z)
-{
-    Frame f;
-    if (!inHud || n < 1 || n > 16 || !GetFrame(f)) { Mask_orig(n, pos, z); return; }
-    float p[32];
-    for (int i = 0; i < n; i++) {
-        p[i*2] = pos[i*2];
-        p[i*2+1] = f.cy + (pos[i*2+1] - f.cy) * FLAT;
-    }
-    Mask_orig(n, p, z);
-}
-
 // наклон плавно растёт со скоростью
 static float* (*Speed)(int);
 static void* (*Ped)(int);
@@ -306,7 +292,6 @@ ON_MOD_LOAD()
     Speed = (float* (*)(int))aml->GetSym(game, "_Z15FindPlayerSpeedi");
     HOOK("_ZN6CRadar9DrawBlipsEf", Blips_hook, Blips_orig);
     HOOK("_ZN9CSprite2d4DrawERK5CRectRK5CRGBA", Rect_hook, Rect_orig);
-    HOOK("_ZN9CSprite2d15SetMaskVerticesEiPff", Mask_hook, Mask_orig);
     HOOK("_ZN4CHud9DrawRadarEv", Hud_hook, Hud_orig);
     HOOK("_ZN6CRadar16DrawRadarSectionEiii", Section_hook, Section_orig);
     HOOK("_ZN6CRadar15DrawAreaOnRadarERK5CRectRK5CRGBAb", Area_hook, Area_orig);
