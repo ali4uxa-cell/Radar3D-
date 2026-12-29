@@ -1,8 +1,8 @@
-// Radar3D 0.6: наклон миникарты. GTA SA 2.00, 32 бита
+// Radar3D 0.8: наклон миникарты. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <stdint.h>
 
-MYMOD(my.gtasa.radar3d, Radar3D, 0.6, Me)
+MYMOD(my.gtasa.radar3d, Radar3D, 0.8, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define TILT 0.30f   // сила наклона: 0 - нет, 0.45 - очень сильный
@@ -130,7 +130,8 @@ static int Slice(const Pt* in, int n, Pt* out, bool byY, float sign, float limit
 static void Draw_hook(int type, void* verts, int n, uint16_t* idx, int ni)
 {
     Frame f;
-    if (!inPoly || pieceN == 0 || n != pieceN || !GetFrame(f)) { Draw_orig(type, verts, n, idx, ni); return; }
+    if (!inPoly || pieceN == 0 || ni != 3 * pieceN - 6 || !GetFrame(f)) { Draw_orig(type, verts, n, idx, ni); return; }
+    int corners = pieceN;    // n от игры всегда 8, настоящее число углов - у нас
     pieceN = 0;
 
     float w = 2 * f.rx / CELLS, h = 2 * f.ry / CELLS;
@@ -138,7 +139,7 @@ static void Draw_hook(int type, void* verts, int n, uint16_t* idx, int ni)
         for (int j = 0; j < CELLS; j++) {
             float x0 = f.cx - f.rx + i * w, y0 = f.cy - f.ry + j * h;
             Pt a[16], b[16];
-            int m = Slice(piece, n, a, false,  1, x0);
+            int m = Slice(piece, corners, a, false,  1, x0);
             m = Slice(a, m, b, false, -1, x0 + w);
             m = Slice(b, m, a, true,   1, y0);
             m = Slice(a, m, b, true,  -1, y0 + h);
@@ -150,15 +151,22 @@ static void Draw_hook(int type, void* verts, int n, uint16_t* idx, int ni)
                 Tilt(f, pos[k*2], pos[k*2+1]);
                 uv[k*2] = b[k].u; uv[k*2+1] = b[k].v;
             }
-            uint16_t ind[36];
-            int c = 0;
-            if (type == 5) {                       // веер
-                for (int k = 0; k < m; k++) ind[c++] = k;
-            } else {                               // список треугольников
-                for (int k = 2; k < m; k++) { ind[c++] = 0; ind[c++] = k - 1; ind[c++] = k; }
+            // в буфере игры (maVertices) всего 8 вершин: большой кусок рисуем за два раза
+            for (int first = 1; first < m - 1; first += 6) {
+                int count = m - first;           // вершин помимо нулевой
+                if (count > 7) count = 7;
+                float p[16], t[16];
+                for (int k = 0; k <= count; k++) {
+                    int src = k == 0 ? 0 : first + k - 1;
+                    p[k*2] = pos[src*2]; p[k*2+1] = pos[src*2+1];
+                    t[k*2] = uv[src*2];  t[k*2+1] = uv[src*2+1];
+                }
+                int total = count + 1, c = 0;
+                uint16_t ind[18];
+                for (int k = 2; k < total; k++) { ind[c++] = 0; ind[c++] = k - 1; ind[c++] = k; }
+                Verts_orig(total, p, t, &pieceColor);   // вершины записывает сама игра
+                Draw_orig(type, verts, total, ind, c);
             }
-            Verts_orig(m, pos, uv, &pieceColor);   // вершины записывает сама игра
-            Draw_orig(type, verts, m, ind, c);
         }
 }
 
@@ -188,6 +196,14 @@ static void Rot_hook(void* s, float x, float y, float ang, float size, uint32_t 
     Rot_orig(s, x, y, ang, size, col);
 }
 
+// квадратные и треугольные метки (цели, люди, машины) игра рисует отдельной функцией
+static void (*Trace_orig)(float, float, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t);
+static void Trace_hook(float x, float y, uint32_t size, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t kind)
+{
+    if (inHud) TiltIcon(x, y);
+    Trace_orig(x, y, size, r, g, b, a, kind);
+}
+
 #define HOOK(name, fn, orig) do { void* p = (void*)aml->GetSym(game, name); \
     if (p) aml->Hook(p, (void*)fn, (void**)&orig); } while (0)
 
@@ -207,4 +223,5 @@ ON_MOD_LOAD()
     if (base) aml->HookPLT((void*)(base + 0x67053C), (void*)Draw_hook, (void**)&Draw_orig);
     HOOK("_ZN6CRadar15DrawRadarSpriteEtffh", Sprite_hook, Sprite_orig);
     HOOK("_ZN6CRadar23DrawRotatingRadarSpriteEP9CSprite2dffff5CRGBA", Rot_hook, Rot_orig);
+    HOOK("_ZN6CRadar24ShowRadarTraceWithHeightEffjhhhhh", Trace_hook, Trace_orig);
 }
