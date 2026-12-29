@@ -1,11 +1,18 @@
-// Radar3D 0.8: наклон миникарты. GTA SA 2.00, 32 бита
+// Radar3D 1.0: наклон миникарты. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <stdint.h>
 
-MYMOD(my.gtasa.radar3d, Radar3D, 0.8, Me)
+MYMOD(my.gtasa.radar3d, Radar3D, 1.0, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
-#define TILT 0.30f   // сила наклона: 0 - нет, 0.45 - очень сильный
+#define BASE_TILT 0.40f   // наклон, когда стоим: 0 - нет
+#define SPEED_TILT 0.05f  // добавка к наклону на большой скорости
+#define SHADE 0.22f       // дымка вдали: 0 - выключить
+#define FLAT 0.90f        // высота радара: 1 - круг, меньше - сплюснутый
+#define ICON_DEPTH 0.22f  // насколько дальние значки меньше, а ближние больше
+#define SHADOW 0.07f      // сдвиг тени под радаром: 0 - без тени
+
+static float TILT = BASE_TILT;   // текущий наклон
 #define CELLS 8      // на сколько клеток по стороне дробить радар: больше - ровнее дороги
 
 struct Vec2 { float x, y; };
@@ -15,6 +22,8 @@ static void (*ToScreen)(Vec2*, const Vec2*);
 
 static bool inHud = false;    // сейчас рисуется радар на экране (не карта в меню)
 static bool inPoly = false;   // сейчас рисуется кусок карты
+static bool inBlips = false;  // сейчас рисуются значки
+static float spriteScale = 0; // не 0: рисуется картинка-значок такого размера
 
 struct Frame { float cx, cy, rx, ry; };   // центр и половина размера радара на экране
 
@@ -35,7 +44,16 @@ static void Tilt(const Frame& f, float& x, float& y)
     float d = 1.0f - TILT * v;
     if (d < 0.3f) d = 0.3f;
     x = f.cx + u * (1.0f + TILT) / d * f.rx;
-    y = f.cy + v * (1.0f + TILT) / d * f.ry;
+    y = f.cy + v * (1.0f + TILT) / d * f.ry * FLAT;
+}
+
+// размер значка по его месту на уже наклонённом радаре
+static float Depth(const Frame& f, float y)
+{
+    float v = (y - f.cy) / (f.ry * FLAT);
+    if (v < -1) v = -1;
+    if (v > 1) v = 1;
+    return 1.0f + ICON_DEPTH * v;
 }
 
 // отрезает часть куска карты по прямой a*x + b*y + c >= 0 (координаты радара)
@@ -77,9 +95,6 @@ static int Clip_hook(Vec2* out, const Vec2* in)
     for (int i = 0; i < k; i++) out[i] = a[i];
     return k;
 }
-
-static void (*Hud_orig)();
-static void Hud_hook() { inHud = true; Hud_orig(); inHud = false; }
 
 static void (*Section_orig)(int, int, int);
 static void Section_hook(int a, int b, int c) { inPoly = inHud; Section_orig(a, b, c); inPoly = false; }
@@ -145,6 +160,13 @@ static void Draw_hook(int type, void* verts, int n, uint16_t* idx, int ni)
             m = Slice(a, m, b, true,  -1, y0 + h);
             if (m < 3 || m > 12) continue;
 
+            // чем дальше ряд клеток от центра вверх, тем он темнее
+            float far = 1.0f - 2.0f * (j + 0.5f) / CELLS;   // 1 - верх, 0 и меньше - центр и низ
+            float light = far > 0 ? 1.0f - SHADE * far : 1.0f;
+            uint32_t color = pieceColor;
+            uint8_t* rgb = (uint8_t*)&color;                 // прозрачность (4-й байт) не трогаем
+            for (int k = 0; k < 3; k++) rgb[k] = (uint8_t)(rgb[k] * (1.0f - (1.0f - light) * (k == 0 ? 1.0f : k == 1 ? 0.75f : 0.35f)));
+
             float pos[24], uv[24];
             for (int k = 0; k < m; k++) {
                 pos[k*2] = b[k].x; pos[k*2+1] = b[k].y;
@@ -164,35 +186,37 @@ static void Draw_hook(int type, void* verts, int n, uint16_t* idx, int ni)
                 int total = count + 1, c = 0;
                 uint16_t ind[18];
                 for (int k = 2; k < total; k++) { ind[c++] = 0; ind[c++] = k - 1; ind[c++] = k; }
-                Verts_orig(total, p, t, &pieceColor);   // вершины записывает сама игра
+                Verts_orig(total, p, t, &color);        // вершины записывает сама игра
                 Draw_orig(type, verts, total, ind, c);
             }
         }
 }
 
-// значки и стрелка игрока
-static void TiltIcon(float& x, float& y)
+// значки и стрелка игрока; возвращает их размер
+static float TiltIcon(float& x, float& y)
 {
     Frame f;
-    if (!GetFrame(f)) return;
+    if (!GetFrame(f)) return 1.0f;
     Tilt(f, x, y);
     if (x < f.cx - f.rx) x = f.cx - f.rx;
     if (x > f.cx + f.rx) x = f.cx + f.rx;
-    if (y < f.cy - f.ry) y = f.cy - f.ry;
-    if (y > f.cy + f.ry) y = f.cy + f.ry;
+    if (y < f.cy - f.ry * FLAT) y = f.cy - f.ry * FLAT;
+    if (y > f.cy + f.ry * FLAT) y = f.cy + f.ry * FLAT;
+    return Depth(f, y);
 }
 
 static void (*Sprite_orig)(uint16_t, float, float, uint8_t);
 static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 {
-    if (inHud) TiltIcon(x, y);
+    if (inHud) spriteScale = TiltIcon(x, y);
     Sprite_orig(id, x, y, a);
+    spriteScale = 0;
 }
 
 static void (*Rot_orig)(void*, float, float, float, float, uint32_t);
 static void Rot_hook(void* s, float x, float y, float ang, float size, uint32_t col)
 {
-    if (inHud) TiltIcon(x, y);
+    if (inHud) size *= TiltIcon(x, y);
     Rot_orig(s, x, y, ang, size, col);
 }
 
@@ -200,9 +224,74 @@ static void Rot_hook(void* s, float x, float y, float ang, float size, uint32_t 
 static void (*Trace_orig)(float, float, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t);
 static void Trace_hook(float x, float y, uint32_t size, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t kind)
 {
-    if (inHud) TiltIcon(x, y);
+    if (inHud) size = (uint32_t)(size * TiltIcon(x, y) + 0.5f);
     Trace_orig(x, y, size, r, g, b, a, kind);
 }
+
+static void (*Blips_orig)(float);
+static void Blips_hook(float a) { inBlips = true; Blips_orig(a); inBlips = false; }
+
+struct Rect { float x1, y1, x2, y2; };
+
+static float Abs(float a) { return a < 0 ? -a : a; }
+
+// картинки-значки и четыре четверти рамки радара
+static void (*Rect_orig)(void*, const Rect*, const uint32_t*);
+static void Rect_hook(void* s, const Rect* in, const uint32_t* col)
+{
+    Frame f;
+    if (!inHud || !GetFrame(f)) { Rect_orig(s, in, col); return; }
+    Rect r = *in;
+    if (spriteScale > 0) {
+        float mx = (r.x1 + r.x2) / 2, my = (r.y1 + r.y2) / 2;
+        r.x1 = mx + (r.x1 - mx) * spriteScale; r.x2 = mx + (r.x2 - mx) * spriteScale;
+        r.y1 = my + (r.y1 - my) * spriteScale; r.y2 = my + (r.y2 - my) * spriteScale;
+    } else if (!inBlips) {
+        // четверть рамки: один угол в центре радара
+        bool cornerX = Abs(r.x1 - f.cx) < 0.15f * f.rx || Abs(r.x2 - f.cx) < 0.15f * f.rx;
+        bool cornerY = Abs(r.y1 - f.cy) < 0.15f * f.ry || Abs(r.y2 - f.cy) < 0.15f * f.ry;
+        if (cornerX && cornerY && Abs(r.x2 - r.x1) < 1.6f * f.rx && Abs(r.y2 - r.y1) < 1.6f * f.ry) {
+            r.y1 = f.cy + (r.y1 - f.cy) * FLAT;
+            r.y2 = f.cy + (r.y2 - f.cy) * FLAT;
+            if (SHADOW > 0 && (r.y1 + r.y2) / 2 > f.cy) {   // тень только под нижней половиной
+                Rect sh = r;
+                sh.y1 += SHADOW * f.ry; sh.y2 += SHADOW * f.ry;
+                uint32_t black = (*col & 0xFF000000u) / 2 & 0xFF000000u;
+                Rect_orig(s, &sh, &black);
+            }
+        }
+    }
+    Rect_orig(s, &r, col);
+}
+
+// круглая маска, которая обрезает карту: сплющиваем вместе с радаром
+static void (*Mask_orig)(int, float*, float);
+static void Mask_hook(int n, float* pos, float z)
+{
+    Frame f;
+    if (!inHud || n < 1 || n > 16 || !GetFrame(f)) { Mask_orig(n, pos, z); return; }
+    float p[32];
+    for (int i = 0; i < n; i++) {
+        p[i*2] = pos[i*2];
+        p[i*2+1] = f.cy + (pos[i*2+1] - f.cy) * FLAT;
+    }
+    Mask_orig(n, p, z);
+}
+
+// наклон плавно растёт со скоростью
+static float* (*Speed)(int);
+static void* (*Ped)(int);
+static void UpdateTilt()
+{
+    float k = 0;
+    float* v = (Speed && Ped && Ped(-1)) ? Speed(-1) : nullptr;   // без игрока скорость не спрашиваем
+    if (v) k = __builtin_sqrtf(v[0]*v[0] + v[1]*v[1]) / 0.8f;   // 0.8 - примерно 140 км/ч
+    if (k > 1) k = 1;
+    TILT += (BASE_TILT + SPEED_TILT * k - TILT) * 0.04f;
+}
+
+static void (*Hud_orig)();
+static void Hud_hook() { UpdateTilt(); inHud = true; Hud_orig(); inHud = false; }
 
 #define HOOK(name, fn, orig) do { void* p = (void*)aml->GetSym(game, name); \
     if (p) aml->Hook(p, (void*)fn, (void**)&orig); } while (0)
@@ -213,6 +302,11 @@ ON_MOD_LOAD()
     if (!game) return;
     ToScreen = (void (*)(Vec2*, const Vec2*))aml->GetSym(game, "_ZN6CRadar32TransformRadarPointToScreenSpaceER9CVector2DRKS0_");
     if (!ToScreen) return;
+    Ped = (void* (*)(int))aml->GetSym(game, "_Z13FindPlayerPedi");
+    Speed = (float* (*)(int))aml->GetSym(game, "_Z15FindPlayerSpeedi");
+    HOOK("_ZN6CRadar9DrawBlipsEf", Blips_hook, Blips_orig);
+    HOOK("_ZN9CSprite2d4DrawERK5CRectRK5CRGBA", Rect_hook, Rect_orig);
+    HOOK("_ZN9CSprite2d15SetMaskVerticesEiPff", Mask_hook, Mask_orig);
     HOOK("_ZN4CHud9DrawRadarEv", Hud_hook, Hud_orig);
     HOOK("_ZN6CRadar16DrawRadarSectionEiii", Section_hook, Section_orig);
     HOOK("_ZN6CRadar15DrawAreaOnRadarERK5CRectRK5CRGBAb", Area_hook, Area_orig);
