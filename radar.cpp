@@ -1,4 +1,4 @@
-// Radar3D 5.0: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 5.4: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 5.0, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 5.4, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -262,7 +262,7 @@ static void Rot_hook(void* s, float x, float y, float ang, float size, const uin
     uint32_t color = *col, shade = Shade(color);
     float d = 2 * size * ICON_SHADOW, h = 2 * size * LIFT;
     Rot_orig(s, x + d, y + d * 0.6f, ang, size, &shade);
-    for (int i = 0; i < LAYERS; i++) {
+    for (int i = 0; LIFT > 0 && i < LAYERS; i++) {
         uint32_t side = Side(color, i);
         Rot_orig(s, x, y - h * i / LAYERS, ang, size, &side);
     }
@@ -280,7 +280,7 @@ static void Trace_hook(float x, float y, uint32_t size, uint8_t r, uint8_t g, ui
     if (inHud) size = (uint32_t)(size * TiltIcon(x, y) + 0.5f);
     float d = 2 * size * ICON_SHADOW, h = 2 * size * LIFT;
     Trace_orig(x + d, y + d * 0.6f, size, 0, 0, 0, a / 2, kind);
-    for (int i = 0; i < LAYERS; i++)
+    for (int i = 0; LIFT > 0 && i < LAYERS; i++)
         Trace_orig(x, y - h * i / LAYERS, size, SideByte(r, i), SideByte(g, i), SideByte(b, i), a, kind);
     Trace_orig(x, y - h, size, r, g, b, a, kind);
 }
@@ -305,7 +305,7 @@ static void Rect_hook(void* s, const Rect* in, const uint32_t* col)
         uint32_t shade = Shade(*col);
         Rect t = { r.x1 + d, r.y1 + d * 0.6f, r.x2 + d, r.y2 + d * 0.6f };
         Rect_orig(s, &t, &shade);
-        for (int i = 0; i < LAYERS; i++) {
+        for (int i = 0; LIFT > 0 && i < LAYERS; i++) {
             float up = h * i / LAYERS;
             t = { r.x1, r.y1 - up, r.x2, r.y2 - up };
             uint32_t side = Side(*col, i);
@@ -358,6 +358,7 @@ static int gpsState;                 // 0 - не грузили, 1 - готов�
 static int* route; static int routeN, routeFrom;
 static bool direct;                   // метка рядом, а дороги петляют: ведём прямо
 static bool onLast;                   // уже едем по прямому куску от дороги к метке
+static float fromX, fromY;              // откуда построен маршрут
 static float tgtX, tgtY, meX, meY, meZ, lastRx = 100;
 // видно ли из точки в точку (стены и объекты), функция самой игры
 static bool (*Sight)(const float*, const float*, bool, bool, bool, bool, bool, bool, bool);
@@ -446,7 +447,7 @@ static bool LoadNodes()
             memcpy(&x, n + 8, 2); memcpy(&y, n + 10, 2); memcpy(&z, n + 12, 2); memcpy(&first, n + 16, 2); memcpy(&flags, n + 24, 4);
             Node& nd = nodes[base[a] + i];
             nd.x = x / 8.0f; nd.y = y / 8.0f; nd.z = z / 8.0f; nd.water = (flags & 0x80) != 0; nd.first = linkN;
-            for (uint32_t k = 0; k < (flags & 0xF) && first + k < h[4]; k++) {
+            for (uint32_t k = 0; k < (flags & 0xF) && first + k < h[4] && linkN < linkTotal; k++) {
                 uint16_t la, ln;
                 memcpy(&la, l + (first + k) * 4, 2); memcpy(&ln, l + (first + k) * 4 + 2, 2);
                 if (la < 64 && ln < base[la + 1] - base[la]) links[linkN++] = base[la] + ln;
@@ -457,6 +458,13 @@ static bool LoadNodes()
     for (int a = 0; a < 64; a++) free(data[a]);
     if (ok) DropIslands();
     return ok;
+}
+
+// нет ли стены между точками (игра знает стены только рядом с игроком)
+static bool Clear(float ax, float ay, float az, float bx, float by, float bz)
+{
+    float from[3] = { ax, ay, az }, to[3] = { bx, by, bz };
+    return !Sight || Sight(from, to, true, false, false, true, false, false, false);
 }
 
 static float Dist(float ax, float ay, float bx, float by) { return __builtin_sqrtf((ax-bx)*(ax-bx) + (ay-by)*(ay-by)); }
@@ -496,69 +504,10 @@ static int Starts(bool water, int* out)
     return m;
 }
 
-// Убираем "лесенки": если маршрут поворачивает то влево, то вправо, но не уходит
-// далеко от прямой, промежуточные точки пропускаем. Обычные повороты дорог остаются.
-static void RemoveStairs()
-{
-    const float maxOff = 50.0f;   // насколько (м) зубец может отходить от прямой
-    int out = 0, i = 0;
-    while (i < routeN) {
-        route[out++] = route[i];
-        int next = i + 1, turns = 0, side = 0;
-        for (int j = i + 2; j < routeN && j <= i + 12; j++) {
-            const Node& a = nodes[route[j - 2]];
-            const Node& b = nodes[route[j - 1]];
-            const Node& c = nodes[route[j]];
-            float ux = b.x - a.x, uy = b.y - a.y, vx = c.x - b.x, vy = c.y - b.y;
-            float len = __builtin_sqrtf((ux*ux + uy*uy) * (vx*vx + vy*vy));
-            float turn = len > 0 ? (ux * vy - uy * vx) / len : 0;
-            if (turn > 0.5f || turn < -0.5f) {
-                int now = turn > 0 ? 1 : -1;
-                if (now == side) break;   // два поворота в одну сторону - это настоящая дорога
-                side = now; turns++;
-            }
-            const Node& s = nodes[route[i]];
-            float dx = c.x - s.x, dy = c.y - s.y, chord = __builtin_sqrtf(dx*dx + dy*dy);
-            bool close = chord > 1.0f;
-            float worst = 0;
-            for (int k = i + 1; close && k < j; k++) {
-                const Node& p = nodes[route[k]];
-                float off = __builtin_fabsf((p.x - s.x) * dy - (p.y - s.y) * dx) / chord;
-                if (off > worst) worst = off;
-                if (off > maxOff || __builtin_fabsf(p.z - s.z) > 6.0f) close = false;
-            }
-            if (close && (turns >= 3 || (turns == 2 && worst <= 12.0f))) next = j;
-        }
-        i = next;
-    }
-    routeN = out;
-}
-
-// Крюк у самой метки: если метка уже рядом, а дороги ведут к ней в обход
-// или зубцами, обрываем маршрут раньше и ведём к метке напрямую.
-static void CutTail()
-{
-    const float nearTgt = 450.0f;   // с какого расстояния до метки (м) можно срезать
-    const float detour = 1.3f;      // во сколько раз дорога длиннее прямой, чтобы срезать
-    if (routeN < 2) return;
-    const Node& end = nodes[route[routeN - 1]];
-    float total = Dist(end.x, end.y, tgtX, tgtY);
-    for (int i = 1; i < routeN; i++)
-        total += Dist(nodes[route[i-1]].x, nodes[route[i-1]].y, nodes[route[i]].x, nodes[route[i]].y);
-    float done = 0;
-    for (int i = 0; i < routeN - 1; i++) {
-        const Node& n = nodes[route[i]];
-        if (i) done += Dist(nodes[route[i-1]].x, nodes[route[i-1]].y, n.x, n.y);
-        float straight = Dist(n.x, n.y, tgtX, tgtY), rest = total - done;
-        if (straight < nearTgt && rest > straight * detour && rest - straight > 40.0f &&
-            __builtin_fabsf(n.z - end.z) < 6.0f) { routeN = i + 1; return; }
-    }
-}
-
 // Мелкие изломы (смена полосы, развязки): точки, что лежат почти на прямой, выкидываем
 static void Straighten()
 {
-    const float maxOff = 7.0f;    // насколько (м) дорога может отходить от прямой
+    const float maxOff = 3.0f;    // насколько (м) дорога может отходить от прямой
     if (routeN < 3) return;
     int out = 0, i = 0;
     while (i < routeN - 1) {
@@ -590,25 +539,44 @@ static void Straighten()
 static void TrimStart()
 {
     int skip = 0;
-    while (skip < routeN) {
+    while (skip + 1 < routeN) {   // последнюю точку не выбрасываем
         const Node& a = nodes[route[skip]];
-        bool last = skip + 1 >= routeN;
-        float nx = last ? tgtX : nodes[route[skip + 1]].x;
-        float ny = last ? tgtY : nodes[route[skip + 1]].y;
+        const Node& b = nodes[route[skip + 1]];
+        float nx = b.x, ny = b.y;
         float ux = a.x - meX, uy = a.y - meY, vx = nx - a.x, vy = ny - a.y;
         float len = __builtin_sqrtf((ux*ux + uy*uy) * (vx*vx + vy*vy));
         if (len < 1.0f || (ux*vx + uy*vy) / len > -0.5f || Dist(meX, meY, nx, ny) > 150.0f ||
             __builtin_fabsf(a.z - meZ) > 6.0f) break;
+        if (!Clear(meX, meY, meZ + 0.5f, b.x, b.y, b.z + 1.0f)) break;   // напрямую мешает стена
         skip++;
     }
     for (int i = skip; skip && i < routeN; i++) route[i - skip] = route[i];
     routeN -= skip;
 }
 
+// Срез: если дальнюю точку маршрута видно напрямую и так заметно короче,
+// ведём сразу к ней, а точки до неё пропускаем.
+static void Shortcut()
+{
+    const float reach = 150.0f;   // дальше стены проверяются ненадёжно
+    float len = 0, x = meX, y = meY;
+    int to = 0;
+    for (int i = 0; i < routeN; i++) {
+        const Node& n = nodes[route[i]];
+        len += Dist(x, y, n.x, n.y); x = n.x; y = n.y;
+        float d = Dist(meX, meY, n.x, n.y);
+        if (d < reach && len > d * 1.25f && len - d > 20.0f && __builtin_fabsf(n.z - meZ) < 4.0f &&
+            Clear(meX, meY, meZ + 0.5f, n.x, n.y, n.z + 1.0f)) to = i;
+    }
+    for (int i = to; to && i < routeN; i++) route[i - to] = route[i];
+    routeN -= to;
+}
+
 // A*: кратчайший путь по всей карте
 static void FindRoute()
 {
     routeN = routeFrom = 0; onLast = direct = false;
+    fromX = meX; fromY = meY;
     int road = Nearest(meX, meY, false), sea = Nearest(meX, meY, true);
     if (road < 0) return;
     bool water = sea >= 0 && Dist(meX, meY, nodes[sea].x, nodes[sea].y) < 40.0f &&
@@ -669,20 +637,15 @@ static void FindRoute()
         if (goal >= 0) {
             for (int u = goal; u >= 0 && routeN < nodeN; u = prev[u]) route[routeN++] = u;
             for (int i = 0; i < routeN / 2; i++) { int t = route[i]; route[i] = route[routeN-1-i]; route[routeN-1-i] = t; }
-            CutTail();
-            RemoveStairs();
             Straighten();
             TrimStart();
-            // Без дорог (аэродром, поле, двор) не водим кругами: если дорога намного
-            // длиннее прямой и стен на прямой нет, ведём напрямик.
+            Shortcut();
+            // Напрямик к самой метке: если она недалеко, стен нет, а по дороге заметно дальше.
             float straight = Dist(meX, meY, tgtX, tgtY), len = 0, x = meX, y = meY;
             for (int i = 0; i < routeN; i++) { len += Dist(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
             len += Dist(x, y, tgtX, tgtY);
-            bool offRoad = Dist(meX, meY, nodes[road].x, nodes[road].y) > 20.0f ||
-                           Dist(tgtX, tgtY, nodes[goal >= 0 ? goal : road].x, nodes[goal >= 0 ? goal : road].y) > 25.0f;
-            if (offRoad && straight < 700.0f && len > straight * 1.3f) {
-                float from[3] = { meX, meY, meZ + 0.7f }, to[3] = { tgtX, tgtY, meZ + 0.7f };
-                if (!Sight || Sight(from, to, true, false, false, true, false, false, false)) { direct = true; routeN = 0; }
+            if (straight < 150.0f && len > straight * 1.25f && __builtin_fabsf(nodes[goal >= 0 ? goal : road].z - meZ) < 4.0f) {
+                if (Clear(meX, meY, meZ + 0.7f, tgtX, tgtY, meZ + 0.7f)) { direct = true; routeN = 0; }
             }
         }
     }
@@ -757,6 +720,15 @@ static void UpdateGps(bool canArrive)
     }
     routeFrom = at;
     onLast = false;
+    if (routeN > 0 && routeFrom == 0) {      // ещё едем к первой точке (например срезаем)
+        const Node& n = nodes[route[0]];
+        float dx = n.x - fromX, dy = n.y - fromY, len = dx*dx + dy*dy;
+        float t = len > 0 ? ((meX - fromX) * dx + (meY - fromY) * dy) / len : 0;
+        if (t < 0) t = 0;
+        if (t > 1) t = 1;
+        float d = Dist(meX, meY, fromX + dx * t, fromY + dy * t);
+        if (d < best) best = d;
+    }
     // прямой кусок от конца дороги до метки - тоже часть маршрута, на нём не пересчитываем
     if (routeN > 0) {
         const Node& e = nodes[route[routeN - 1]];
@@ -769,7 +741,8 @@ static void UpdateGps(bool canArrive)
         }
     }
     if (wait > 0) wait--;
-    if (changed || (wait == 0 && (routeN == 0 || direct || best > 28.0f))) { oldX = tgtX; oldY = tgtY; wait = 30; FindRoute(); }
+    if (changed || (wait == 0 && (direct ? Dist(meX, meY, tgtX, tgtY) > 170.0f || !Clear(meX, meY, meZ + 0.7f, tgtX, tgtY, meZ + 0.7f)
+                                            : routeN == 0 || best > 28.0f))) { oldX = tgtX; oldY = tgtY; wait = 30; FindRoute(); }
 }
 
 static void Line(float ax, float ay, float bx, float by, float w, uint32_t color)
@@ -844,7 +817,7 @@ static void Segment(float x0, float y0, float x1, float y1)
 static void Corner(float& x, float& y, float bx, float by, float cx, float cy)
 {
     float in = Dist(x, y, bx, by), out = Dist(bx, by, cx, cy);
-    float r = 12.0f;                          // радиус скругления, м
+    float r = 6.0f;                           // радиус скругления, м
     if (r > in) r = in;
     if (r > out * 0.5f) r = out * 0.5f;
     float cross = (bx - x) * (cy - by) - (by - y) * (cx - bx);
@@ -874,7 +847,9 @@ static void DrawRoute()
         float cy = i + 1 < routeN ? nodes[route[i + 1]].y : tgtY;
         Corner(x, y, n.x, n.y, cx, cy);
     }
-    Segment(x, y, tgtX, tgtY);
+    // последний кусок до метки: только короткий и без стены, иначе линия кончается на дороге
+    if (direct || (Dist(x, y, tgtX, tgtY) < 40.0f && Clear(x, y, meZ + 0.7f, tgtX, tgtY, meZ + 0.7f)))
+        Segment(x, y, tgtX, tgtY);
 }
 
 // шрифт самой игры
@@ -982,7 +957,6 @@ ON_MOD_LOAD()
         traces = (uint8_t*)aml->GetSym(game, "_ZN6CRadar13ms_RadarTraceE");
         ToRadar = (void (*)(Vec2*, const Vec2*))aml->GetSym(game, "_ZN6CRadar35TransformRealWorldPointToRadarSpaceER9CVector2DRKS0_");
     }
-    cfg->Save();
     FOpen  = (int (*)(int, void**, const char*, int))aml->GetSym(game, "_Z11OS_FileOpen14OSFileDataAreaPPvPKc16OSFileAccessType");
     FRead  = (int (*)(void*, void*, int))aml->GetSym(game, "_Z11OS_FileReadPvS_i");
     FSeek  = (int (*)(void*, int))aml->GetSym(game, "_Z18OS_FileSetPositionPvi");
