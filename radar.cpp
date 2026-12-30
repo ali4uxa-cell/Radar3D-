@@ -1,4 +1,4 @@
-// Radar3D 3.9: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 4.0: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 3.9, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 4.0, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -481,6 +481,42 @@ static int Starts(bool water, int* out)
     return m;
 }
 
+// Убираем "лесенки": если маршрут поворачивает то влево, то вправо, но не уходит
+// далеко от прямой, промежуточные точки пропускаем. Обычные повороты дорог остаются.
+static void RemoveStairs()
+{
+    const float maxOff = 50.0f;   // насколько (м) зубец может отходить от прямой
+    int out = 0, i = 0;
+    while (i < routeN) {
+        route[out++] = route[i];
+        int next = i + 1, turns = 0, side = 0;
+        for (int j = i + 2; j < routeN && j <= i + 12; j++) {
+            const Node& a = nodes[route[j - 2]];
+            const Node& b = nodes[route[j - 1]];
+            const Node& c = nodes[route[j]];
+            float ux = b.x - a.x, uy = b.y - a.y, vx = c.x - b.x, vy = c.y - b.y;
+            float len = __builtin_sqrtf((ux*ux + uy*uy) * (vx*vx + vy*vy));
+            float turn = len > 0 ? (ux * vy - uy * vx) / len : 0;
+            if (turn > 0.5f || turn < -0.5f) {
+                int now = turn > 0 ? 1 : -1;
+                if (now == side) break;   // два поворота в одну сторону - это настоящая дорога
+                side = now; turns++;
+            }
+            const Node& s = nodes[route[i]];
+            float dx = c.x - s.x, dy = c.y - s.y, chord = __builtin_sqrtf(dx*dx + dy*dy);
+            bool close = chord > 1.0f;
+            for (int k = i + 1; close && k < j; k++) {
+                const Node& p = nodes[route[k]];
+                float off = __builtin_fabsf((p.x - s.x) * dy - (p.y - s.y) * dx) / chord;
+                if (off > maxOff || __builtin_fabsf(p.z - s.z) > 6.0f) close = false;
+            }
+            if (close && turns >= 3) next = j;
+        }
+        i = next;
+    }
+    routeN = out;
+}
+
 // A*: кратчайший путь по всей карте
 static void FindRoute()
 {
@@ -510,6 +546,7 @@ static void FindRoute()
             cost[v] = 2.5f * Dist(meX, meY, nodes[v].x, nodes[v].y) + 6.0f * __builtin_fabsf(nodes[v].z - meZ);
             push(cost[v] + Dist(nodes[v].x, nodes[v].y, nodes[goal].x, nodes[goal].y), v);
         }
+        int closest = -1; float closestD = 1e18f;   // запасная цель, если до метки дороги не соединены
         while (size > 0) {
             Item top = heap[0], last = heap[--size];
             int i = 0;
@@ -521,6 +558,8 @@ static void FindRoute()
             }
             heap[i] = last;
             int u = top.node;
+            float left = Dist(nodes[u].x, nodes[u].y, tgtX, tgtY);
+            if (left < closestD) { closestD = left; closest = u; }
             if (u == goal) break;
             if (top.key > cost[u] + Dist(nodes[u].x, nodes[u].y, nodes[goal].x, nodes[goal].y) + 0.5f) continue;
             for (int k = 0; k < nodes[u].count; k++) {
@@ -531,9 +570,11 @@ static void FindRoute()
                 push(c + Dist(nodes[v].x, nodes[v].y, nodes[goal].x, nodes[goal].y), v);
             }
         }
-        if (cost[goal] < 1e18f) {
+        if (cost[goal] >= 1e18f) goal = closest;   // ведём как можно ближе к метке
+        if (goal >= 0) {
             for (int u = goal; u >= 0 && routeN < nodeN; u = prev[u]) route[routeN++] = u;
             for (int i = 0; i < routeN / 2; i++) { int t = route[i]; route[i] = route[routeN-1-i]; route[routeN-1-i] = t; }
+            RemoveStairs();
         }
     }
     free(cost); free(prev); free(heap);
@@ -555,9 +596,8 @@ static float ToPart(int i, float& t)
 static int Ahead()
 {
     if (routeFrom >= routeN) return routeN;
-    float t; ToPart(routeFrom, t);
     // первую точку пропускаем, только если уже едем по этому отрезку, а не стоим сбоку от него
-    float d = ToPart(routeFrom, t);
+    float t, d = ToPart(routeFrom, t);
     bool onIt = d < 12 && __builtin_fabsf(nodes[route[routeFrom]].z - meZ) < 4;
     return routeFrom + (t > 0 && onIt && routeFrom + 1 < routeN ? 1 : 0);
 }
@@ -608,7 +648,7 @@ static void UpdateGps(bool canArrive)
     }
     routeFrom = at;
     if (wait > 0) wait--;
-    if (changed || (wait == 0 && (routeN == 0 || best > 40.0f))) { oldX = tgtX; oldY = tgtY; wait = 45; FindRoute(); }
+    if (changed || (wait == 0 && (routeN == 0 || best > 60.0f))) { oldX = tgtX; oldY = tgtY; wait = 45; FindRoute(); }
 }
 
 static void Line(float ax, float ay, float bx, float by, float w, uint32_t color)
