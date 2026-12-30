@@ -1,4 +1,4 @@
-// Radar3D 4.0: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 4.1: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 4.0, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 4.1, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -239,7 +239,6 @@ static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
     else if (MENU_3D && inBlips) spriteScale = 1;   // в меню без наклона: метки остаются на местах
     Sprite_orig(id, x, y, a);
     spriteScale = 0;
-
 }
 
 // CRGBA у игры передаётся указателем, хотя в имени функции он "по значению"
@@ -258,7 +257,6 @@ static void Rot_hook(void* s, float x, float y, float ang, float size, const uin
         Rot_orig(s, x, y - h * i / LAYERS, ang, size, &side);
     }
     Rot_orig(s, x, y - h, ang, size, &color);
-
 }
 
 // квадратные и треугольные метки (цели, люди, машины) игра рисует отдельной функцией
@@ -274,9 +272,7 @@ static void Trace_hook(float x, float y, uint32_t size, uint8_t r, uint8_t g, ui
     for (int i = 0; i < LAYERS; i++)
         Trace_orig(x, y - h * i / LAYERS, size, SideByte(r, i), SideByte(g, i), SideByte(b, i), a, kind);
     Trace_orig(x, y - h, size, r, g, b, a, kind);
-
 }
-
 
 struct Rect { float x1, y1, x2, y2; };
 
@@ -342,12 +338,13 @@ static Node* nodes; static int* links;
 static int nodeN, linkN;
 static int gpsState;                 // 0 - не грузили, 1 - готово, -1 - дороги не найдены
 static int* route; static int routeN, routeFrom;
+static bool onLast;                   // уже едем по прямому куску от дороги к метке
 static float tgtX, tgtY, meX, meY, meZ, lastRx = 100;
 // видно ли из точки в точку (стены и объекты), функция самой игры
 static bool (*Sight)(const float*, const float*, bool, bool, bool, bool, bool, bool, bool);
 static bool hasTarget;
-static uint8_t* traces;
-static int* currArea;              // номер помещения, 0 - улица              // CRadar::ms_RadarTrace, по 0x28 байт
+static uint8_t* traces;            // CRadar::ms_RadarTrace, по 0x28 байт
+static int* currArea;              // номер помещения, 0 - улица
 static void (*ToRadar)(Vec2*, const Vec2*);
 static void (*Poly)(float, float, float, float, float, float, float, float, const uint32_t*);
 
@@ -517,10 +514,31 @@ static void RemoveStairs()
     routeN = out;
 }
 
+// Крюк у самой метки: если метка уже рядом, а дороги ведут к ней в обход
+// или зубцами, обрываем маршрут раньше и ведём к метке напрямую.
+static void CutTail()
+{
+    const float nearTgt = 450.0f;   // с какого расстояния до метки (м) можно срезать
+    const float detour = 1.3f;      // во сколько раз дорога длиннее прямой, чтобы срезать
+    if (routeN < 2) return;
+    const Node& end = nodes[route[routeN - 1]];
+    float total = Dist(end.x, end.y, tgtX, tgtY);
+    for (int i = 1; i < routeN; i++)
+        total += Dist(nodes[route[i-1]].x, nodes[route[i-1]].y, nodes[route[i]].x, nodes[route[i]].y);
+    float done = 0;
+    for (int i = 0; i < routeN - 1; i++) {
+        const Node& n = nodes[route[i]];
+        if (i) done += Dist(nodes[route[i-1]].x, nodes[route[i-1]].y, n.x, n.y);
+        float straight = Dist(n.x, n.y, tgtX, tgtY), rest = total - done;
+        if (straight < nearTgt && rest > straight * detour && rest - straight > 40.0f &&
+            __builtin_fabsf(n.z - end.z) < 6.0f) { routeN = i + 1; return; }
+    }
+}
+
 // A*: кратчайший путь по всей карте
 static void FindRoute()
 {
-    routeN = routeFrom = 0;
+    routeN = routeFrom = 0; onLast = false;
     int road = Nearest(meX, meY, false), sea = Nearest(meX, meY, true);
     if (road < 0) return;
     bool water = sea >= 0 && Dist(meX, meY, nodes[sea].x, nodes[sea].y) < 40.0f &&
@@ -574,6 +592,7 @@ static void FindRoute()
         if (goal >= 0) {
             for (int u = goal; u >= 0 && routeN < nodeN; u = prev[u]) route[routeN++] = u;
             for (int i = 0; i < routeN / 2; i++) { int t = route[i]; route[i] = route[routeN-1-i]; route[routeN-1-i] = t; }
+            CutTail();
             RemoveStairs();
         }
     }
@@ -595,7 +614,7 @@ static float ToPart(int i, float& t)
 // первая точка маршрута впереди игрока
 static int Ahead()
 {
-    if (routeFrom >= routeN) return routeN;
+    if (onLast || routeFrom >= routeN) return routeN;   // дорога уже позади
     // первую точку пропускаем, только если уже едем по этому отрезку, а не стоим сбоку от него
     float t, d = ToPart(routeFrom, t);
     bool onIt = d < 12 && __builtin_fabsf(nodes[route[routeFrom]].z - meZ) < 4;
@@ -647,6 +666,18 @@ static void UpdateGps(bool canArrive)
         if (d < best) { best = d; at = i; }
     }
     routeFrom = at;
+    onLast = false;
+    // прямой кусок от конца дороги до метки - тоже часть маршрута, на нём не пересчитываем
+    if (routeN > 0) {
+        const Node& e = nodes[route[routeN - 1]];
+        float dx = tgtX - e.x, dy = tgtY - e.y, len = dx*dx + dy*dy;
+        float t = len > 0 ? ((meX - e.x) * dx + (meY - e.y) * dy) / len : 0;
+        if (t > 0) {
+            if (t > 1) t = 1;
+            float d = Dist(meX, meY, e.x + dx * t, e.y + dy * t);
+            if (d < best) { best = d; if (d < 12) { routeFrom = routeN - 1; onLast = true; } }
+        }
+    }
     if (wait > 0) wait--;
     if (changed || (wait == 0 && (routeN == 0 || best > 60.0f))) { oldX = tgtX; oldY = tgtY; wait = 45; FindRoute(); }
 }
@@ -780,7 +811,6 @@ static void Blips_hook(float a)
         DrawRoute();                   // линия под значками
     }
     inBlips = true; Blips_orig(a); inBlips = false;
-
 }
 
 static void (*Hud_orig)();
@@ -791,7 +821,6 @@ static void Hud_hook()
 
     inHud = true; Hud_orig(); inHud = false;
     if (Poly && ToRadar) DrawDistance();
-
 }
 
 #define HOOK(name, fn, orig) do { void* p = (void*)aml->GetSym(game, name); \
