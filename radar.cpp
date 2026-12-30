@@ -1,4 +1,4 @@
-// Radar3D 3.3: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 3.7: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 3.3, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 3.7, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -231,9 +231,11 @@ static float TiltIcon(float& x, float& y)
     return Depth(f, y);
 }
 
+static void GrabMap();
 static void (*Sprite_orig)(uint16_t, float, float, uint8_t);
 static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 {
+    GrabMap();
 
     if (inHud) spriteScale = TiltIcon(x, y);
     else if (MENU_3D && inBlips) spriteScale = 1;   // в меню без наклона: метки остаются на местах
@@ -246,6 +248,7 @@ static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 static void (*Rot_orig)(void*, float, float, float, float, const uint32_t*);
 static void Rot_hook(void* s, float x, float y, float ang, float size, const uint32_t* col)
 {
+    GrabMap();
     bool menu = MENU_3D && !inHud && inBlips;
     if (!inHud && !menu) { Rot_orig(s, x, y, ang, size, col); return; }
 
@@ -265,6 +268,7 @@ static void Rot_hook(void* s, float x, float y, float ang, float size, const uin
 static void (*Trace_orig)(float, float, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t);
 static void Trace_hook(float x, float y, uint32_t size, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t kind)
 {
+    GrabMap();
     bool menu = MENU_3D && !inHud && inBlips;
     if (!inHud && !menu) { Trace_orig(x, y, size, r, g, b, a, kind); return; }
 
@@ -337,12 +341,14 @@ static void UpdateTilt()
 
 // ===================== СВОЙ GPS =====================
 // Дороги читаем сами из gta3.img (nodes0..63.dat), поэтому длина пути не ограничена.
-struct Node { float x, y; int first, count; bool water; };
+struct Node { float x, y, z; int first, count; bool water; };
 static Node* nodes; static int* links;
 static int nodeN, linkN;
 static int gpsState;                 // 0 - не грузили, 1 - готово, -1 - дороги не найдены
 static int* route; static int routeN, routeFrom;
-static float tgtX, tgtY, meX, meY, lastRx = 100;
+static float tgtX, tgtY, meX, meY, meZ, lastRx = 100;
+// видно ли из точки в точку (стены и объекты), функция самой игры
+static bool (*Sight)(const float*, const float*, bool, bool, bool, bool, bool, bool, bool);
 static bool hasTarget;
 static uint8_t* traces;              // CRadar::ms_RadarTrace, по 0x28 байт
 static void (*ToRadar)(Vec2*, const Vec2*);
@@ -424,10 +430,10 @@ static bool LoadNodes()
         const uint8_t* n = data[a] + 20;
         const uint8_t* l = n + h[0] * 28 + h[3] * 14;
         for (uint32_t i = 0; i < h[1]; i++, n += 28) {
-            int16_t x, y; uint16_t first; uint32_t flags;
-            memcpy(&x, n + 8, 2); memcpy(&y, n + 10, 2); memcpy(&first, n + 16, 2); memcpy(&flags, n + 24, 4);
+            int16_t x, y, z; uint16_t first; uint32_t flags;
+            memcpy(&x, n + 8, 2); memcpy(&y, n + 10, 2); memcpy(&z, n + 12, 2); memcpy(&first, n + 16, 2); memcpy(&flags, n + 24, 4);
             Node& nd = nodes[base[a] + i];
-            nd.x = x / 8.0f; nd.y = y / 8.0f; nd.water = (flags & 0x80) != 0; nd.first = linkN;
+            nd.x = x / 8.0f; nd.y = y / 8.0f; nd.z = z / 8.0f; nd.water = (flags & 0x80) != 0; nd.first = linkN;
             for (uint32_t k = 0; k < (flags & 0xF) && first + k < h[4]; k++) {
                 uint16_t la, ln;
                 memcpy(&la, l + (first + k) * 4, 2); memcpy(&ln, l + (first + k) * 4 + 2, 2);
@@ -454,6 +460,30 @@ static int Nearest(float x, float y, bool water)
     return best;
 }
 
+// Откуда можно начать: ближайшие дороги с учётом высоты, до которых не мешает стена.
+static int Starts(bool water, int* out)
+{
+    const int K = 16;
+    int near[K]; float score[K]; int n = 0;
+    for (int i = 0; i < nodeN; i++) {
+        if (nodes[i].water != water || !nodes[i].count) continue;
+        float dx = nodes[i].x - meX, dy = nodes[i].y - meY, dz = (nodes[i].z - meZ) * 4;   // этаж выше - это далеко
+        float d = dx*dx + dy*dy + dz*dz;
+        if (n == K && d >= score[K-1]) continue;
+        int j = n < K ? n++ : K - 1;
+        while (j > 0 && score[j-1] > d) { score[j] = score[j-1]; near[j] = near[j-1]; j--; }
+        score[j] = d; near[j] = i;
+    }
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        const Node& nd = nodes[near[i]];
+        float from[3] = { meX, meY, meZ + 0.5f }, to[3] = { nd.x, nd.y, nd.z + 1.0f };
+        if (!Sight || Sight(from, to, true, false, false, true, false, false, false)) out[m++] = near[i];
+    }
+    if (!m && n) out[m++] = near[0];       // ничего не видно (тоннель, дом) - берём ближайшую
+    return m;
+}
+
 // A*: кратчайший путь по всей карте
 static void FindRoute()
 {
@@ -462,16 +492,27 @@ static void FindRoute()
     if (road < 0) return;
     bool water = sea >= 0 && Dist(meX, meY, nodes[sea].x, nodes[sea].y) < 40.0f &&
                  Dist(meX, meY, nodes[sea].x, nodes[sea].y) < Dist(meX, meY, nodes[road].x, nodes[road].y);
-    int start = water ? sea : road, goal = Nearest(tgtX, tgtY, water);
-    if (goal < 0) return;
+    int goal = Nearest(tgtX, tgtY, water);
+    int starts[16], startN = Starts(water, starts);
+    if (goal < 0 || !startN) return;
 
     struct Item { float key; int node; };
     float* cost = (float*)malloc(nodeN * sizeof(float));
     int* prev = (int*)malloc(nodeN * sizeof(int));
-    Item* heap = (Item*)malloc((linkN + 2) * sizeof(Item));
+    Item* heap = (Item*)malloc((linkN + 32) * sizeof(Item));
     if (cost && prev && heap) {
         for (int i = 0; i < nodeN; i++) { cost[i] = 1e18f; prev[i] = -1; }
-        int size = 1; heap[0] = { 0, start }; cost[start] = 0;
+        int size = 0;
+        auto push = [&](float key, int node) {
+            int j = size++;
+            while (j > 0 && heap[(j-1)/2].key > key) { heap[j] = heap[(j-1)/2]; j = (j-1)/2; }
+            heap[j] = { key, node };
+        };
+        for (int i = 0; i < startN; i++) {      // до дороги по бездорожью "дороже", чем по ней
+            int v = starts[i];
+            cost[v] = 2.5f * Dist(meX, meY, nodes[v].x, nodes[v].y) + 6.0f * __builtin_fabsf(nodes[v].z - meZ);
+            push(cost[v] + Dist(nodes[v].x, nodes[v].y, nodes[goal].x, nodes[goal].y), v);
+        }
         while (size > 0) {
             Item top = heap[0], last = heap[--size];
             int i = 0;
@@ -488,12 +529,9 @@ static void FindRoute()
             for (int k = 0; k < nodes[u].count; k++) {
                 int v = links[nodes[u].first + k];
                 float c = cost[u] + Dist(nodes[u].x, nodes[u].y, nodes[v].x, nodes[v].y);
-                if (c >= cost[v] || size >= linkN + 1) continue;
+                if (c >= cost[v] || size >= linkN + 31) continue;
                 cost[v] = c; prev[v] = u;
-                Item it = { c + Dist(nodes[v].x, nodes[v].y, nodes[goal].x, nodes[goal].y), v };
-                int j = size++;
-                while (j > 0 && heap[(j-1)/2].key > it.key) { heap[j] = heap[(j-1)/2]; j = (j-1)/2; }
-                heap[j] = it;
+                push(c + Dist(nodes[v].x, nodes[v].y, nodes[goal].x, nodes[goal].y), v);
             }
         }
         if (cost[goal] < 1e18f) {
@@ -521,7 +559,10 @@ static int Ahead()
 {
     if (routeFrom >= routeN) return routeN;
     float t; ToPart(routeFrom, t);
-    return routeFrom + (t > 0 && routeFrom + 1 < routeN ? 1 : 0);
+    // первую точку пропускаем, только если уже едем по этому отрезку, а не стоим сбоку от него
+    float d = ToPart(routeFrom, t);
+    bool onIt = d < 12 && __builtin_fabsf(nodes[route[routeFrom]].z - meZ) < 4;
+    return routeFrom + (t > 0 && onIt && routeFrom + 1 < routeN ? 1 : 0);
 }
 
 static void UpdateGps()
@@ -550,7 +591,7 @@ static void UpdateGps()
     if (!gpsState) gpsState = LoadNodes() ? 1 : -1;
     float* m = *(float**)(ped + 0x14);
     float* pos = m ? m + 12 : (float*)(ped + 4);
-    meX = pos[0]; meY = pos[1];
+    meX = pos[0]; meY = pos[1]; meZ = pos[2];
     if (gpsState != 1) return;
 
     static float oldX, oldY; static int wait;
@@ -575,12 +616,35 @@ static void Line(float ax, float ay, float bx, float by, float w, uint32_t color
     Poly(ax - dy, ay + dx, ax + dy, ay - dx, bx - dy, by + dx, bx + dy, by - dx, &color);
 }
 
+static Vec2 map0, mapX, mapY;   // где на большой карте точки мира (0,0), (1000,0), (0,1000)
+static bool mapOk;
+static void GrabMap()
+{
+    if (inHud || !inBlips || !ToRadar) return;
+    const Vec2 w[3] = { {0, 0}, {1000, 0}, {0, 1000} };
+    Vec2 r, *out[3] = { &map0, &mapX, &mapY };
+    for (int i = 0; i < 3; i++) { ToRadar(&r, &w[i]); ToScreen(out[i], &r); }
+    mapOk = true;
+}
+static Vec2 OnMap(float x, float y)
+{
+    float a = x / 1000, b = y / 1000;
+    return { map0.x + (mapX.x - map0.x) * a + (mapY.x - map0.x) * b,
+             map0.y + (mapX.y - map0.y) * a + (mapY.y - map0.y) * b };
+}
+
 // отрезок в мировых координатах; на радаре режется точно по рамке
 static void Segment(float x0, float y0, float x1, float y1)
 {
+    if (!inHud) {            // большая карта
+        if (!mapOk) return;
+        Vec2 p = OnMap(x0, y0), q = OnMap(x1, y1);
+        Line(p.x, p.y, q.x, q.y, lastRx * 0.035f, 0xFF1E1EDCu);
+        return;
+    }
     Vec2 wa = {x0, y0}, wb = {x1, y1}, a, b;
     ToRadar(&a, &wa); ToRadar(&b, &wb);
-    if (inHud) {
+    {
         const float planes[4][3] = { { -(1 + TILT), TILT, 1 }, { 1 + TILT, TILT, 1 }, { 0, 1, 1 / (1 + 2 * TILT) }, { 0, -1, 1 } };
         float t0 = 0, t1 = 1;
         for (int i = 0; i < 4; i++) {
@@ -598,8 +662,9 @@ static void Segment(float x0, float y0, float x1, float y1)
     Vec2 p, q;
     ToScreen(&p, &a); ToScreen(&q, &b);
     Frame f;
-    if (inHud) { if (!GetFrame(f)) return; lastRx = f.rx; Tilt(f, p.x, p.y); Tilt(f, q.x, q.y); }
-    Line(p.x, p.y, q.x, q.y, lastRx * (inHud ? 0.045f : 0.035f), 0xFF1E1EDCu);
+    if (!GetFrame(f)) return;
+    lastRx = f.rx; Tilt(f, p.x, p.y); Tilt(f, q.x, q.y);
+    Line(p.x, p.y, q.x, q.y, lastRx * 0.045f, 0xFF1E1EDCu);
 }
 
 static void DrawRoute()
@@ -611,27 +676,44 @@ static void DrawRoute()
     Segment(x, y, tgtX, tgtY);
 }
 
-// свой шрифт 3x5: цифры, точка, К, М, E
-static void Text(const char* s, float cx, float y, float px)
+// шрифт самой игры
+static void  (*FontScale)(float);
+static void  (*FontStyle)(uint8_t);
+static void  (*FontColor)(const uint32_t*);
+static void  (*FontDrop)(const uint32_t*);
+static void  (*FontEdge)(int8_t);
+static void  (*FontAlign)(uint8_t);
+static void  (*FontProp)(uint8_t);
+static void  (*FontBack)(uint8_t, uint8_t);
+static void  (*FontCentre)(float);
+static void  (*FontPrint)(float, float, uint16_t*);
+static float (*FontHeight)(bool);
+static void  (*FontRender)();
+static int fontChoice = 2;   // TextFont в ini: 1 - как часы и деньги, 2 - как субтитры (как на карте), 3 - как меню
+
+static void Text(const char* s, float cx, float y, float height)
 {
-    static const char* set = "0123456789.KME";
-    static const uint16_t glyph[] = { 0x7B6F, 0x2C97, 0x73E7, 0x73CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249, 0x7BEF, 0x7BCF,
-                                      0x0002, 0x5BAD, 0x5FED, 0x79E7 };
-    float x = cx - (strlen(s) * 4 - 1) * px / 2;
-    for (int pass = 0; pass < 2; pass++) {       // сначала тень, потом белый
-        float o = pass ? 0 : px * 0.6f, gx = x;
-        uint32_t color = pass ? 0xFFFFFFFFu : 0xFF000000u;
-        for (const char* c = s; *c; c++, gx += 4 * px) {
-            const char* found = strchr(set, *c);
-            if (!found) continue;
-            uint16_t g = glyph[found - set];
-            for (int bit = 0; bit < 15; bit++)
-                if (g & (1 << (14 - bit))) {
-                    float l = gx + (bit % 3) * px + o, t = y + (bit / 3) * px + o;
-                    Poly(l, t, l + px, t, l, t + px, l + px, t + px, &color);
-                }
-        }
-    }
+    if (!FontScale || !FontStyle || !FontColor || !FontPrint) return;
+    uint16_t w[24]; int n = 0;
+    while (s[n] && n < 23) { w[n] = (uint8_t)s[n]; n++; }
+    w[n] = 0;
+    uint32_t white = 0xFFFFFFFFu, black = 0xFF000000u;
+    FontStyle(fontChoice == 2 ? 1 : fontChoice == 3 ? 2 : 3);
+    if (FontBack) FontBack(0, 0);
+    if (FontProp) FontProp(1);
+    if (FontAlign) FontAlign(0);              // по центру
+    if (FontCentre) FontCentre(10000.0f);     // без переноса строки
+    FontScale(1.0f);
+    float one = FontHeight ? FontHeight(false) : 0;   // высота букв при масштабе 1
+    float scale = one > 1 ? height / one : 0.6f;
+    if (scale < 0.1f) scale = 0.1f;           // защита от гигантского или невидимого текста
+    if (scale > 4.0f) scale = 4.0f;
+    FontScale(scale);
+    if (FontDrop) FontDrop(&black);
+    if (FontEdge) FontEdge(2);                // чёрная обводка
+    FontColor(&white);
+    FontPrint(cx, y, w);
+    if (FontRender) FontRender();
 }
 
 static void DrawDistance()
@@ -646,9 +728,9 @@ static void DrawDistance()
     for (int i = Ahead(); i < routeN; i++) { d += Dist(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
     d += Dist(x, y, tgtX, tgtY);
     if (gpsState != 1) strcpy(s, "E1");                       // дороги не прочитались
-    else if (d >= 1000) snprintf(s, sizeof(s), "%.2fKM", d / 1000);
-    else snprintf(s, sizeof(s), "%dM", (int)d);
-    Text(s, f.cx, f.cy + f.ry * FLAT + f.ry * 0.14f, f.ry * 0.045f);
+    else if (d >= 1000) snprintf(s, sizeof(s), "%.2f km", d / 1000);
+    else snprintf(s, sizeof(s), "%d m", (int)d);
+    Text(s, f.cx, f.cy + f.ry * FLAT + f.ry * 0.12f, f.ry * 0.28f);
 }
 
 static void (*Blips_orig)(float);
@@ -699,6 +781,22 @@ ON_MOD_LOAD()
     FSeek  = (int (*)(void*, int))aml->GetSym(game, "_Z18OS_FileSetPositionPvi");
     FClose = (int (*)(void*))aml->GetSym(game, "_Z12OS_FileClosePv");
     ClearBlip = (void (*)(int))aml->GetSym(game, "_ZN6CRadar9ClearBlipEi");
+    *(void**)&Sight = (void*)aml->GetSym(game, "_ZN6CWorld21GetIsLineOfSightClearERK7CVectorS2_bbbbbbb");
+    fontChoice = cfg->Bind("TextFont", 2)->GetInt();
+    cfg->Save();
+#define SYM(var, name) *(void**)&var = (void*)aml->GetSym(game, name)
+    SYM(FontScale,  "_ZN5CFont8SetScaleEf");
+    SYM(FontStyle,  "_ZN5CFont12SetFontStyleEh");
+    SYM(FontColor,  "_ZN5CFont8SetColorE5CRGBA");
+    SYM(FontDrop,   "_ZN5CFont12SetDropColorE5CRGBA");
+    SYM(FontEdge,   "_ZN5CFont7SetEdgeEa");
+    SYM(FontAlign,  "_ZN5CFont14SetOrientationEh");
+    SYM(FontProp,   "_ZN5CFont15SetProportionalEh");
+    SYM(FontBack,   "_ZN5CFont13SetBackgroundEhh");
+    SYM(FontCentre, "_ZN5CFont13SetCentreSizeEf");
+    SYM(FontPrint,  "_ZN5CFont11PrintStringEffPt");
+    SYM(FontHeight, "_ZN5CFont9GetHeightEb");
+    SYM(FontRender, "_ZN5CFont16RenderFontBufferEv");
     HOOK("_ZN6CRadar9DrawBlipsEf", Blips_hook, Blips_orig);
     HOOK("_ZN9CSprite2d4DrawERK5CRectRK5CRGBA", Rect_hook, Rect_orig);
     HOOK("_ZN4CHud9DrawRadarEv", Hud_hook, Hud_orig);
