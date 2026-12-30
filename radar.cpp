@@ -1,4 +1,4 @@
-// Radar3D 4.1: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 4.2: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 4.1, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 4.2, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -338,6 +338,7 @@ static Node* nodes; static int* links;
 static int nodeN, linkN;
 static int gpsState;                 // 0 - не грузили, 1 - готово, -1 - дороги не найдены
 static int* route; static int routeN, routeFrom;
+static bool direct;                   // метка рядом, а дороги петляют: ведём прямо
 static bool onLast;                   // уже едем по прямому куску от дороги к метке
 static float tgtX, tgtY, meX, meY, meZ, lastRx = 100;
 // видно ли из точки в точку (стены и объекты), функция самой игры
@@ -538,7 +539,7 @@ static void CutTail()
 // A*: кратчайший путь по всей карте
 static void FindRoute()
 {
-    routeN = routeFrom = 0; onLast = false;
+    routeN = routeFrom = 0; onLast = direct = false;
     int road = Nearest(meX, meY, false), sea = Nearest(meX, meY, true);
     if (road < 0) return;
     bool water = sea >= 0 && Dist(meX, meY, nodes[sea].x, nodes[sea].y) < 40.0f &&
@@ -594,6 +595,13 @@ static void FindRoute()
             for (int i = 0; i < routeN / 2; i++) { int t = route[i]; route[i] = route[routeN-1-i]; route[routeN-1-i] = t; }
             CutTail();
             RemoveStairs();
+            // весь путь от игрока намного длиннее прямой до близкой метки - петлю не рисуем
+            float straight = Dist(meX, meY, tgtX, tgtY), len = 0, x = meX, y = meY;
+            for (int i = 0; i < routeN; i++) { len += Dist(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
+            len += Dist(x, y, tgtX, tgtY);
+            direct = routeN > 0 && straight < 450.0f && len > straight * 1.3f && len - straight > 40.0f &&
+                     __builtin_fabsf(nodes[route[routeN - 1]].z - meZ) < 8.0f;
+            if (direct) routeN = 1;
         }
     }
     free(cost); free(prev); free(heap);
@@ -614,7 +622,7 @@ static float ToPart(int i, float& t)
 // первая точка маршрута впереди игрока
 static int Ahead()
 {
-    if (onLast || routeFrom >= routeN) return routeN;   // дорога уже позади
+    if (direct || onLast || routeFrom >= routeN) return routeN;   // дорога уже позади
     // первую точку пропускаем, только если уже едем по этому отрезку, а не стоим сбоку от него
     float t, d = ToPart(routeFrom, t);
     bool onIt = d < 12 && __builtin_fabsf(nodes[route[routeFrom]].z - meZ) < 4;
@@ -679,7 +687,7 @@ static void UpdateGps(bool canArrive)
         }
     }
     if (wait > 0) wait--;
-    if (changed || (wait == 0 && (routeN == 0 || best > 60.0f))) { oldX = tgtX; oldY = tgtY; wait = 45; FindRoute(); }
+    if (changed || (wait == 0 && (routeN == 0 || direct || best > 60.0f))) { oldX = tgtX; oldY = tgtY; wait = 45; FindRoute(); }
 }
 
 static void Line(float ax, float ay, float bx, float by, float w, uint32_t color)
@@ -715,7 +723,9 @@ static void Segment(float x0, float y0, float x1, float y1)
     Vec2 wa = {x0, y0}, wb = {x1, y1}, a, b;
     ToRadar(&a, &wa); ToRadar(&b, &wb);
     {
-        const float planes[4][3] = { { -(1 + TILT), TILT, 1 }, { 1 + TILT, TILT, 1 }, { 0, 1, 1 / (1 + 2 * TILT) }, { 0, -1, 1 } };
+        const float m = 0.07f;   // отступ на толщину линии, чтобы она не вылезала за рамку
+        const float planes[4][3] = { { -(1 + TILT), TILT, 1 - m * (1 + TILT) }, { 1 + TILT, TILT, 1 - m * (1 + TILT) },
+                                     { 0, 1, 1 / (1 + 2 * TILT) - m }, { 0, -1, 1 - m } };
         float t0 = 0, t1 = 1;
         for (int i = 0; i < 4; i++) {
             float p = planes[i][0]*a.x + planes[i][1]*a.y + planes[i][2];
