@@ -1,4 +1,4 @@
-// Radar3D 3.7: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 3.8: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 3.7, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 3.8, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -231,11 +231,12 @@ static float TiltIcon(float& x, float& y)
     return Depth(f, y);
 }
 
-static void GrabMap();
+static void SpriteAnchor(int, float, float);
+static void PlayerAnchor(float, float);
 static void (*Sprite_orig)(uint16_t, float, float, uint8_t);
 static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 {
-    GrabMap();
+    SpriteAnchor(id, x, y);
 
     if (inHud) spriteScale = TiltIcon(x, y);
     else if (MENU_3D && inBlips) spriteScale = 1;   // в меню без наклона: метки остаются на местах
@@ -248,7 +249,7 @@ static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 static void (*Rot_orig)(void*, float, float, float, float, const uint32_t*);
 static void Rot_hook(void* s, float x, float y, float ang, float size, const uint32_t* col)
 {
-    GrabMap();
+    PlayerAnchor(x, y);
     bool menu = MENU_3D && !inHud && inBlips;
     if (!inHud && !menu) { Rot_orig(s, x, y, ang, size, col); return; }
 
@@ -268,7 +269,6 @@ static void Rot_hook(void* s, float x, float y, float ang, float size, const uin
 static void (*Trace_orig)(float, float, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t);
 static void Trace_hook(float x, float y, uint32_t size, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t kind)
 {
-    GrabMap();
     bool menu = MENU_3D && !inHud && inBlips;
     if (!inHud && !menu) { Trace_orig(x, y, size, r, g, b, a, kind); return; }
 
@@ -350,7 +350,8 @@ static float tgtX, tgtY, meX, meY, meZ, lastRx = 100;
 // видно ли из точки в точку (стены и объекты), функция самой игры
 static bool (*Sight)(const float*, const float*, bool, bool, bool, bool, bool, bool, bool);
 static bool hasTarget;
-static uint8_t* traces;              // CRadar::ms_RadarTrace, по 0x28 байт
+static uint8_t* traces;
+static int* currArea;              // номер помещения, 0 - улица              // CRadar::ms_RadarTrace, по 0x28 байт
 static void (*ToRadar)(Vec2*, const Vec2*);
 static void (*Poly)(float, float, float, float, float, float, float, float, const uint32_t*);
 
@@ -592,6 +593,8 @@ static void UpdateGps()
     float* m = *(float**)(ped + 0x14);
     float* pos = m ? m + 12 : (float*)(ped + 4);
     meX = pos[0]; meY = pos[1]; meZ = pos[2];
+    // все помещения игры лежат высоко в небе (z около 1000)
+    if ((currArea && *currArea != 0) || meZ > 950.0f) { hasTarget = false; routeN = 0; return; }
     if (gpsState != 1) return;
 
     static float oldX, oldY; static int wait;
@@ -616,21 +619,66 @@ static void Line(float ax, float ay, float bx, float by, float w, uint32_t color
     Poly(ax - dy, ay + dx, ax + dy, ay - dx, bx - dy, by + dx, bx + dy, by - dx, &color);
 }
 
-static Vec2 map0, mapX, mapY;   // где на большой карте точки мира (0,0), (1000,0), (0,1000)
+// Мы знаем, где значок в мире и где игра нарисовала его на экране.
+// Карта не повёрнута (север сверху), значит: экран X = ox + k*x, экран Y = oy - k*y.
+struct Anchor { float wx, wy, sx, sy; };
+static Anchor anchors[48];
+static int anchorN;
+static float mapK, mapOX, mapOY;
 static bool mapOk;
-static void GrabMap()
+
+static void AddAnchor(float wx, float wy, float sx, float sy)
 {
-    if (inHud || !inBlips || !ToRadar) return;
-    const Vec2 w[3] = { {0, 0}, {1000, 0}, {0, 1000} };
-    Vec2 r, *out[3] = { &map0, &mapX, &mapY };
-    for (int i = 0; i < 3; i++) { ToRadar(&r, &w[i]); ToScreen(out[i], &r); }
-    mapOk = true;
+    if (anchorN < 48) anchors[anchorN++] = { wx, wy, sx, sy };
 }
-static Vec2 OnMap(float x, float y)
+
+static void FitMap()
 {
-    float a = x / 1000, b = y / 1000;
-    return { map0.x + (mapX.x - map0.x) * a + (mapY.x - map0.x) * b,
-             map0.y + (mapX.y - map0.y) * a + (mapY.y - map0.y) * b };
+    int best = 0; float bk = 0, bx = 0, by = 0;
+    float tol = lastRx * 0.25f;
+    for (int i = 0; i < anchorN; i++)          // пробуем пары значков, берём ту, с которой согласны остальные
+        for (int j = i + 1; j < anchorN; j++) {
+            const Anchor &p = anchors[i], &q = anchors[j];
+            float dx = q.wx - p.wx, dy = q.wy - p.wy, len = dx*dx + dy*dy;
+            if (len < 30.0f * 30.0f) continue;
+            float k = ((q.sx - p.sx) * dx - (q.sy - p.sy) * dy) / len;
+            if (k <= 0) continue;
+            float ox = p.sx - k * p.wx, oy = p.sy + k * p.wy;
+            int good = 0;
+            for (int n = 0; n < anchorN; n++) {
+                const Anchor& c = anchors[n];
+                if (__builtin_fabsf(ox + k * c.wx - c.sx) < tol && __builtin_fabsf(oy - k * c.wy - c.sy) < tol) good++;
+            }
+            if (good > best) { best = good; bk = k; bx = ox; by = oy; }
+        }
+    if (best >= 2) { mapK = bk; mapOX = bx; mapOY = by; mapOk = true; }
+    else if (mapOk && anchorN) {               // один значок: масштаб прежний, сдвиг новый
+        mapOX = anchors[0].sx - mapK * anchors[0].wx;
+        mapOY = anchors[0].sy + mapK * anchors[0].wy;
+    }
+}
+static Vec2 OnMap(float x, float y) { return { mapOX + mapK * x, mapOY - mapK * y }; }
+
+// значок на большой карте: берём только такие, что на карте в одном экземпляре
+static void SpriteAnchor(int id, float x, float y)
+{
+    if (inHud || !inBlips || !traces || !id) return;
+    int found = -1, count = 0;
+    for (int i = 0; i < 175; i++) {
+        const uint8_t* t = traces + i * 0x28;
+        if (t[0x24] == id && (t[0x25] & 2)) { found = i; count++; }
+    }
+    if (count != 1) return;
+    float wx, wy;
+    memcpy(&wx, traces + found * 0x28 + 8, 4); memcpy(&wy, traces + found * 0x28 + 12, 4);
+    AddAnchor(wx, wy, x, y);
+}
+
+// стрелка игрока на большой карте
+static void PlayerAnchor(float x, float y)
+{
+    if (inHud || !inBlips || !hasTarget) return;
+    AddAnchor(meX, meY, x, y);
 }
 
 // отрезок в мировых координатах; на радаре режется точно по рамке
@@ -710,7 +758,7 @@ static void Text(const char* s, float cx, float y, float height)
     if (scale > 4.0f) scale = 4.0f;
     FontScale(scale);
     if (FontDrop) FontDrop(&black);
-    if (FontEdge) FontEdge(2);                // чёрная обводка
+    if (FontEdge) FontEdge(1);                // тонкая чёрная обводка
     FontColor(&white);
     FontPrint(cx, y, w);
     if (FontRender) FontRender();
@@ -730,7 +778,7 @@ static void DrawDistance()
     if (gpsState != 1) strcpy(s, "E1");                       // дороги не прочитались
     else if (d >= 1000) snprintf(s, sizeof(s), "%.2f km", d / 1000);
     else snprintf(s, sizeof(s), "%d m", (int)d);
-    Text(s, f.cx, f.cy + f.ry * FLAT + f.ry * 0.12f, f.ry * 0.28f);
+    Text(s, f.cx, f.cy + f.ry * FLAT + f.ry * 0.12f, f.ry * 0.28f * 0.975f);
 }
 
 static void (*Blips_orig)(float);
@@ -740,7 +788,9 @@ static void Blips_hook(float a)
         if (!inHud) UpdateGps();       // метку ставят в меню - строим сразу
         DrawRoute();                   // линия под значками
     }
+    anchorN = 0;
     inBlips = true; Blips_orig(a); inBlips = false;
+    if (!inHud) FitMap();
 
 }
 
@@ -781,6 +831,7 @@ ON_MOD_LOAD()
     FSeek  = (int (*)(void*, int))aml->GetSym(game, "_Z18OS_FileSetPositionPvi");
     FClose = (int (*)(void*))aml->GetSym(game, "_Z12OS_FileClosePv");
     ClearBlip = (void (*)(int))aml->GetSym(game, "_ZN6CRadar9ClearBlipEi");
+    currArea = (int*)aml->GetSym(game, "_ZN5CGame8currAreaE");
     *(void**)&Sight = (void*)aml->GetSym(game, "_ZN6CWorld21GetIsLineOfSightClearERK7CVectorS2_bbbbbbb");
     fontChoice = cfg->Bind("TextFont", 2)->GetInt();
     cfg->Save();
