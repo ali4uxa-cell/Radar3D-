@@ -1,9 +1,12 @@
-// Radar3D 2.7: наклон миникарты. GTA SA 2.00, 32 бита
+// Radar3D 3.3: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 2.7, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 3.3, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -274,12 +277,6 @@ static void Trace_hook(float x, float y, uint32_t size, uint8_t r, uint8_t g, ui
 
 }
 
-static void (*Blips_orig)(float);
-static void Blips_hook(float a)
-{
-    inBlips = true; Blips_orig(a); inBlips = false;
-
-}
 
 struct Rect { float x1, y1, x2, y2; };
 
@@ -338,12 +335,341 @@ static void UpdateTilt()
     TILT += (BASE_TILT + SPEED_TILT * k - TILT) * 0.04f;
 }
 
+// ===================== СВОЙ GPS =====================
+// Дороги читаем сами из gta3.img (nodes0..63.dat), поэтому длина пути не ограничена.
+struct Node { float x, y; int first, count; bool water; };
+static Node* nodes; static int* links;
+static int nodeN, linkN;
+static int gpsState;                 // 0 - не грузили, 1 - готово, -1 - дороги не найдены
+static int* route; static int routeN, routeFrom;
+static float tgtX, tgtY, meX, meY, lastRx = 100;
+static bool hasTarget;
+static uint8_t* traces;              // CRadar::ms_RadarTrace, по 0x28 байт
+static void (*ToRadar)(Vec2*, const Vec2*);
+static void (*Poly)(float, float, float, float, float, float, float, float, const uint32_t*);
+
+static int  (*FOpen)(int, void**, const char*, int);
+static int  (*FRead)(void*, void*, int);
+static int  (*FSeek)(void*, int);
+static int  (*FClose)(void*);
+static void (*ClearBlip)(int);
+static bool ReadAll(void* f, void* to, uint32_t n) { return FRead(f, to, (int)n) == 0; }
+
+// у коротких обрывков обнуляем связи: к ним маршрут не строится
+static void DropIslands()
+{
+    int* queue = (int*)malloc(nodeN * sizeof(int));
+    char* seen = (char*)calloc(nodeN, 1);
+    for (int s = 0; queue && seen && s < nodeN; s++) {
+        if (seen[s]) continue;
+        int n = 1; queue[0] = s; seen[s] = 1;
+        for (int h = 0; h < n; h++) {
+            const Node& u = nodes[queue[h]];
+            for (int k = 0; k < u.count; k++) {
+                int v = links[u.first + k];
+                if (!seen[v]) { seen[v] = 1; queue[n++] = v; }
+            }
+        }
+        if (n < (nodes[s].water ? 10 : 50))
+            for (int i = 0; i < n; i++) nodes[queue[i]].count = 0;
+    }
+    free(queue); free(seen);
+}
+
+static bool LoadNodes()
+{
+    if (!FOpen || !FRead || !FSeek || !FClose) return false;
+    void* f = nullptr;
+    if (FOpen(0, &f, "TEXDB/GTA3.IMG", 0) != 0 || !f) return false;
+
+    uint8_t* data[64] = {};
+    char magic[4]; uint32_t entries = 0;
+    if (!ReadAll(f, magic, 4) || memcmp(magic, "VER2", 4) || !ReadAll(f, &entries, 4) || entries > 100000) { FClose(f); return false; }
+    struct Entry { uint32_t off; uint16_t size, size2; char name[24]; };
+    Entry* dir = (Entry*)malloc(entries * sizeof(Entry));
+    if (!dir || !ReadAll(f, dir, entries * sizeof(Entry))) { free(dir); FClose(f); return false; }
+    for (uint32_t i = 0; i < entries; i++) {
+        char name[25] = {}; memcpy(name, dir[i].name, 24);
+        int area = -1; char tail[8] = {};
+        if ((name[0] != 'n' && name[0] != 'N') || sscanf(name + 1, "%*4c%d.%3s", &area, tail) != 2) continue;
+        if (area < 0 || area > 63 || data[area]) continue;
+        uint32_t bytes = (dir[i].size ? dir[i].size : dir[i].size2) * 2048u;
+        data[area] = (uint8_t*)malloc(bytes);
+        if (data[area] && (bytes < 20 || FSeek(f, (int)(dir[i].off * 2048)) != 0 || !ReadAll(f, data[area], bytes))) { free(data[area]); data[area] = nullptr; }
+        if (data[area]) {   // размеры из заголовка должны помещаться в файл
+            const uint32_t* h = (const uint32_t*)data[area];
+            uint64_t need = 20 + (uint64_t)h[0] * 28 + (uint64_t)h[3] * 14 + (uint64_t)h[4] * 4;
+            if (h[1] > h[0] || need > bytes) { free(data[area]); data[area] = nullptr; }
+        }
+    }
+    free(dir); FClose(f);
+
+    // берём только узлы для транспорта (они идут первыми)
+    int base[65] = {}, linkTotal = 0;
+    for (int a = 0; a < 64; a++) {
+        const uint32_t* h = (const uint32_t*)data[a];   // всего, машинных, пеших, navi, связей
+        base[a + 1] = base[a] + (h ? (int)h[1] : 0);
+        if (h) linkTotal += h[4];
+    }
+    nodeN = base[64];
+    if (nodeN > 0) {
+        nodes = (Node*)calloc(nodeN, sizeof(Node));
+        links = (int*)malloc((linkTotal + 1) * sizeof(int));
+        route = (int*)malloc(nodeN * sizeof(int));
+    }
+    bool ok = nodes && links && route;
+    for (int a = 0; ok && a < 64; a++) {
+        if (!data[a]) continue;
+        const uint32_t* h = (const uint32_t*)data[a];
+        const uint8_t* n = data[a] + 20;
+        const uint8_t* l = n + h[0] * 28 + h[3] * 14;
+        for (uint32_t i = 0; i < h[1]; i++, n += 28) {
+            int16_t x, y; uint16_t first; uint32_t flags;
+            memcpy(&x, n + 8, 2); memcpy(&y, n + 10, 2); memcpy(&first, n + 16, 2); memcpy(&flags, n + 24, 4);
+            Node& nd = nodes[base[a] + i];
+            nd.x = x / 8.0f; nd.y = y / 8.0f; nd.water = (flags & 0x80) != 0; nd.first = linkN;
+            for (uint32_t k = 0; k < (flags & 0xF) && first + k < h[4]; k++) {
+                uint16_t la, ln;
+                memcpy(&la, l + (first + k) * 4, 2); memcpy(&ln, l + (first + k) * 4 + 2, 2);
+                if (la < 64 && ln < base[la + 1] - base[la]) links[linkN++] = base[la] + ln;
+            }
+            nd.count = linkN - nd.first;
+        }
+    }
+    for (int a = 0; a < 64; a++) free(data[a]);
+    if (ok) DropIslands();
+    return ok;
+}
+
+static float Dist(float ax, float ay, float bx, float by) { return __builtin_sqrtf((ax-bx)*(ax-bx) + (ay-by)*(ay-by)); }
+
+static int Nearest(float x, float y, bool water)
+{
+    int best = -1; float bd = 1e18f;
+    for (int i = 0; i < nodeN; i++) {
+        if (nodes[i].water != water || !nodes[i].count) continue;
+        float dx = nodes[i].x - x, dy = nodes[i].y - y, d = dx*dx + dy*dy;
+        if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+}
+
+// A*: кратчайший путь по всей карте
+static void FindRoute()
+{
+    routeN = routeFrom = 0;
+    int road = Nearest(meX, meY, false), sea = Nearest(meX, meY, true);
+    if (road < 0) return;
+    bool water = sea >= 0 && Dist(meX, meY, nodes[sea].x, nodes[sea].y) < 40.0f &&
+                 Dist(meX, meY, nodes[sea].x, nodes[sea].y) < Dist(meX, meY, nodes[road].x, nodes[road].y);
+    int start = water ? sea : road, goal = Nearest(tgtX, tgtY, water);
+    if (goal < 0) return;
+
+    struct Item { float key; int node; };
+    float* cost = (float*)malloc(nodeN * sizeof(float));
+    int* prev = (int*)malloc(nodeN * sizeof(int));
+    Item* heap = (Item*)malloc((linkN + 2) * sizeof(Item));
+    if (cost && prev && heap) {
+        for (int i = 0; i < nodeN; i++) { cost[i] = 1e18f; prev[i] = -1; }
+        int size = 1; heap[0] = { 0, start }; cost[start] = 0;
+        while (size > 0) {
+            Item top = heap[0], last = heap[--size];
+            int i = 0;
+            while (2*i + 1 < size) {
+                int c = 2*i + 1;
+                if (c + 1 < size && heap[c+1].key < heap[c].key) c++;
+                if (last.key <= heap[c].key) break;
+                heap[i] = heap[c]; i = c;
+            }
+            heap[i] = last;
+            int u = top.node;
+            if (u == goal) break;
+            if (top.key > cost[u] + Dist(nodes[u].x, nodes[u].y, nodes[goal].x, nodes[goal].y) + 0.5f) continue;
+            for (int k = 0; k < nodes[u].count; k++) {
+                int v = links[nodes[u].first + k];
+                float c = cost[u] + Dist(nodes[u].x, nodes[u].y, nodes[v].x, nodes[v].y);
+                if (c >= cost[v] || size >= linkN + 1) continue;
+                cost[v] = c; prev[v] = u;
+                Item it = { c + Dist(nodes[v].x, nodes[v].y, nodes[goal].x, nodes[goal].y), v };
+                int j = size++;
+                while (j > 0 && heap[(j-1)/2].key > it.key) { heap[j] = heap[(j-1)/2]; j = (j-1)/2; }
+                heap[j] = it;
+            }
+        }
+        if (cost[goal] < 1e18f) {
+            for (int u = goal; u >= 0 && routeN < nodeN; u = prev[u]) route[routeN++] = u;
+            for (int i = 0; i < routeN / 2; i++) { int t = route[i]; route[i] = route[routeN-1-i]; route[routeN-1-i] = t; }
+        }
+    }
+    free(cost); free(prev); free(heap);
+}
+
+// расстояние от игрока до отрезка маршрута i..i+1; t - какая часть отрезка пройдена
+static float ToPart(int i, float& t)
+{
+    const Node& a = nodes[route[i]];
+    const Node& b = nodes[route[i + 1 < routeN ? i + 1 : i]];
+    float dx = b.x - a.x, dy = b.y - a.y, len = dx*dx + dy*dy;
+    t = len > 0 ? ((meX - a.x) * dx + (meY - a.y) * dy) / len : 0;
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    return Dist(meX, meY, a.x + dx * t, a.y + dy * t);
+}
+
+// первая точка маршрута впереди игрока
+static int Ahead()
+{
+    if (routeFrom >= routeN) return routeN;
+    float t; ToPart(routeFrom, t);
+    return routeFrom + (t > 0 && routeFrom + 1 < routeN ? 1 : 0);
+}
+
+static void UpdateGps()
+{
+    hasTarget = false;
+    uint8_t* ped = (Ped && traces) ? (uint8_t*)Ped(-1) : nullptr;
+    if (!ped) return;
+    // метка игрока на карте: значок 41, слот занят.
+    // Метка должна быть одна: когда появляется новая, все старые удаляем.
+    static int known[175];
+    int fresh = -1, freshN = 0, count = 0, last = -1;
+    for (int i = 0; i < 175; i++) {
+        uint8_t* t = traces + i * 0x28;
+        int id = 0;
+        if (t[0x24] == 41 && (t[0x25] & 2)) { uint16_t c; memcpy(&c, t + 0x14, 2); id = (c << 16) | i; count++; last = i; }
+        if (id && id != known[i]) { fresh = i; freshN++; }
+        known[i] = id;
+    }
+    int keep = fresh >= 0 ? fresh : last;
+    // после загрузки сейва все метки "новые" сразу - тогда не гадаем и не удаляем
+    if (count > 1 && freshN == 1 && ClearBlip)
+        for (int i = 0; i < 175; i++)
+            if (i != keep && known[i]) { ClearBlip(known[i]); known[i] = 0; }
+    if (keep >= 0) { memcpy(&tgtX, traces + keep * 0x28 + 8, 4); memcpy(&tgtY, traces + keep * 0x28 + 12, 4); hasTarget = true; }
+    if (!hasTarget) { routeN = 0; return; }
+    if (!gpsState) gpsState = LoadNodes() ? 1 : -1;
+    float* m = *(float**)(ped + 0x14);
+    float* pos = m ? m + 12 : (float*)(ped + 4);
+    meX = pos[0]; meY = pos[1];
+    if (gpsState != 1) return;
+
+    static float oldX, oldY; static int wait;
+    bool changed = oldX != tgtX || oldY != tgtY;
+    // где мы на маршруте: ближайший отрезок (на трассе точки стоят далеко друг от друга)
+    float best = 1e9f; int at = routeFrom;
+    for (int i = routeFrom; i < routeN && i < routeFrom + 12; i++) {
+        float t, d = ToPart(i, t);
+        if (d < best) { best = d; at = i; }
+    }
+    routeFrom = at;
+    if (wait > 0) wait--;
+    if (changed || (wait == 0 && (routeN == 0 || best > 40.0f))) { oldX = tgtX; oldY = tgtY; wait = 45; FindRoute(); }
+}
+
+static void Line(float ax, float ay, float bx, float by, float w, uint32_t color)
+{
+    float dx = bx - ax, dy = by - ay, len = __builtin_sqrtf(dx*dx + dy*dy);
+    if (len < 0.01f) return;
+    dx *= w / len; dy *= w / len;
+    ax -= dx * 0.5f; ay -= dy * 0.5f; bx += dx * 0.5f; by += dy * 0.5f;   // чтобы не было щелей на поворотах
+    Poly(ax - dy, ay + dx, ax + dy, ay - dx, bx - dy, by + dx, bx + dy, by - dx, &color);
+}
+
+// отрезок в мировых координатах; на радаре режется точно по рамке
+static void Segment(float x0, float y0, float x1, float y1)
+{
+    Vec2 wa = {x0, y0}, wb = {x1, y1}, a, b;
+    ToRadar(&a, &wa); ToRadar(&b, &wb);
+    if (inHud) {
+        const float planes[4][3] = { { -(1 + TILT), TILT, 1 }, { 1 + TILT, TILT, 1 }, { 0, 1, 1 / (1 + 2 * TILT) }, { 0, -1, 1 } };
+        float t0 = 0, t1 = 1;
+        for (int i = 0; i < 4; i++) {
+            float p = planes[i][0]*a.x + planes[i][1]*a.y + planes[i][2];
+            float q = planes[i][0]*b.x + planes[i][1]*b.y + planes[i][2];
+            if (p < 0 && q < 0) return;
+            if (p < 0) { float k = p / (p - q); if (k > t0) t0 = k; }
+            if (q < 0) { float k = p / (p - q); if (k < t1) t1 = k; }
+        }
+        if (t0 >= t1) return;
+        Vec2 s = a, e = b;
+        a = { s.x + (e.x - s.x) * t0, s.y + (e.y - s.y) * t0 };
+        b = { s.x + (e.x - s.x) * t1, s.y + (e.y - s.y) * t1 };
+    }
+    Vec2 p, q;
+    ToScreen(&p, &a); ToScreen(&q, &b);
+    Frame f;
+    if (inHud) { if (!GetFrame(f)) return; lastRx = f.rx; Tilt(f, p.x, p.y); Tilt(f, q.x, q.y); }
+    Line(p.x, p.y, q.x, q.y, lastRx * (inHud ? 0.045f : 0.035f), 0xFF1E1EDCu);
+}
+
+static void DrawRoute()
+{
+    if (!hasTarget || routeN - routeFrom < 1) return;
+    // от игрока к дороге, по дорогам, потом от дороги к самой метке
+    float x = meX, y = meY;
+    for (int i = Ahead(); i < routeN; i++) { Segment(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
+    Segment(x, y, tgtX, tgtY);
+}
+
+// свой шрифт 3x5: цифры, точка, К, М, E
+static void Text(const char* s, float cx, float y, float px)
+{
+    static const char* set = "0123456789.KME";
+    static const uint16_t glyph[] = { 0x7B6F, 0x2C97, 0x73E7, 0x73CF, 0x5BC9, 0x79CF, 0x79EF, 0x7249, 0x7BEF, 0x7BCF,
+                                      0x0002, 0x5BAD, 0x5FED, 0x79E7 };
+    float x = cx - (strlen(s) * 4 - 1) * px / 2;
+    for (int pass = 0; pass < 2; pass++) {       // сначала тень, потом белый
+        float o = pass ? 0 : px * 0.6f, gx = x;
+        uint32_t color = pass ? 0xFFFFFFFFu : 0xFF000000u;
+        for (const char* c = s; *c; c++, gx += 4 * px) {
+            const char* found = strchr(set, *c);
+            if (!found) continue;
+            uint16_t g = glyph[found - set];
+            for (int bit = 0; bit < 15; bit++)
+                if (g & (1 << (14 - bit))) {
+                    float l = gx + (bit % 3) * px + o, t = y + (bit / 3) * px + o;
+                    Poly(l, t, l + px, t, l, t + px, l + px, t + px, &color);
+                }
+        }
+    }
+}
+
+static void DrawDistance()
+{
+    Frame f;
+    inHud = true;
+    bool ok = hasTarget && GetFrame(f);
+    inHud = false;
+    if (!ok) return;
+    char s[16];
+    float d = 0, x = meX, y = meY;
+    for (int i = Ahead(); i < routeN; i++) { d += Dist(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
+    d += Dist(x, y, tgtX, tgtY);
+    if (gpsState != 1) strcpy(s, "E1");                       // дороги не прочитались
+    else if (d >= 1000) snprintf(s, sizeof(s), "%.2fKM", d / 1000);
+    else snprintf(s, sizeof(s), "%dM", (int)d);
+    Text(s, f.cx, f.cy + f.ry * FLAT + f.ry * 0.14f, f.ry * 0.045f);
+}
+
+static void (*Blips_orig)(float);
+static void Blips_hook(float a)
+{
+    if (Poly && ToRadar) {
+        if (!inHud) UpdateGps();       // метку ставят в меню - строим сразу
+        DrawRoute();                   // линия под значками
+    }
+    inBlips = true; Blips_orig(a); inBlips = false;
+
+}
+
 static void (*Hud_orig)();
 static void Hud_hook()
 {
     UpdateTilt();
+    if (Poly && ToRadar) UpdateGps();
 
     inHud = true; Hud_orig(); inHud = false;
+    if (Poly && ToRadar) DrawDistance();
 
 }
 
@@ -362,6 +688,17 @@ ON_MOD_LOAD()
     if (!ToScreen) return;
     Ped = (void* (*)(int))aml->GetSym(game, "_Z13FindPlayerPedi");
     Speed = (float* (*)(int))aml->GetSym(game, "_Z15FindPlayerSpeedi");
+    if (cfg->Bind("GPS", true)->GetBool()) {
+        traces = (uint8_t*)aml->GetSym(game, "_ZN6CRadar13ms_RadarTraceE");
+        ToRadar = (void (*)(Vec2*, const Vec2*))aml->GetSym(game, "_ZN6CRadar35TransformRealWorldPointToRadarSpaceER9CVector2DRKS0_");
+        Poly = (void (*)(float, float, float, float, float, float, float, float, const uint32_t*))aml->GetSym(game, "_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
+    }
+    cfg->Save();
+    FOpen  = (int (*)(int, void**, const char*, int))aml->GetSym(game, "_Z11OS_FileOpen14OSFileDataAreaPPvPKc16OSFileAccessType");
+    FRead  = (int (*)(void*, void*, int))aml->GetSym(game, "_Z11OS_FileReadPvS_i");
+    FSeek  = (int (*)(void*, int))aml->GetSym(game, "_Z18OS_FileSetPositionPvi");
+    FClose = (int (*)(void*))aml->GetSym(game, "_Z12OS_FileClosePv");
+    ClearBlip = (void (*)(int))aml->GetSym(game, "_ZN6CRadar9ClearBlipEi");
     HOOK("_ZN6CRadar9DrawBlipsEf", Blips_hook, Blips_orig);
     HOOK("_ZN9CSprite2d4DrawERK5CRectRK5CRGBA", Rect_hook, Rect_orig);
     HOOK("_ZN4CHud9DrawRadarEv", Hud_hook, Hud_orig);
