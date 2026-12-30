@@ -1,4 +1,4 @@
-// Radar3D 5.4: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 5.5: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 5.4, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 5.5, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -668,10 +668,13 @@ static float ToPart(int i, float& t)
 static int Ahead()
 {
     if (direct || onLast || routeFrom >= routeN) return routeN;   // дорога уже позади
-    // первую точку пропускаем, только если уже едем по этому отрезку, а не стоим сбоку от него
-    float t, d = ToPart(routeFrom, t);
-    bool onIt = d < 12 && __builtin_fabsf(nodes[route[routeFrom]].z - meZ) < 4;
-    return routeFrom + (t > 0 && onIt && routeFrom + 1 < routeN ? 1 : 0);
+    // пропускаем все точки, что остались позади, иначе за стрелкой торчит хвостик
+    int i = routeFrom;
+    for (int k = 0; k < 4 && i + 1 < routeN; k++, i++) {
+        float t, d = ToPart(i, t);
+        if (t <= 0 || d > 20.0f || __builtin_fabsf(nodes[route[i]].z - meZ) > 8.0f) break;
+    }
+    return i;
 }
 
 static void UpdateGps(bool canArrive)
