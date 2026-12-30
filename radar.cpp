@@ -1,4 +1,4 @@
-// Radar3D 4.2: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 4.3: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 4.2, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 4.3, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -42,6 +42,8 @@ static bool inHud = false;    // сейчас рисуется радар на �
 static bool inPoly = false;   // сейчас рисуется кусок карты
 static bool inBlips = false;  // сейчас рисуются значки
 static float spriteScale = 0; // не 0: рисуется картинка-значок такого размера
+// Значки радара видны? В меню CLEO радар спрятан - тогда путь и расстояние тоже не рисуем.
+static bool iconSeen = false, radarShown = false;
 
 struct Frame { float cx, cy, rx, ry; };   // центр и половина размера радара на экране
 
@@ -234,7 +236,7 @@ static float TiltIcon(float& x, float& y)
 static void (*Sprite_orig)(uint16_t, float, float, uint8_t);
 static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 {
-
+    if (inHud && a) iconSeen = true;
     if (inHud) spriteScale = TiltIcon(x, y);
     else if (MENU_3D && inBlips) spriteScale = 1;   // в меню без наклона: метки остаются на местах
     Sprite_orig(id, x, y, a);
@@ -245,6 +247,7 @@ static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 static void (*Rot_orig)(void*, float, float, float, float, const uint32_t*);
 static void Rot_hook(void* s, float x, float y, float ang, float size, const uint32_t* col)
 {
+    if (inHud && col && (*col >> 24)) iconSeen = true;
     bool menu = MENU_3D && !inHud && inBlips;
     if (!inHud && !menu) { Rot_orig(s, x, y, ang, size, col); return; }
 
@@ -263,6 +266,7 @@ static void Rot_hook(void* s, float x, float y, float ang, float size, const uin
 static void (*Trace_orig)(float, float, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t);
 static void Trace_hook(float x, float y, uint32_t size, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t kind)
 {
+    if (inHud && a) iconSeen = true;
     bool menu = MENU_3D && !inHud && inBlips;
     if (!inHud && !menu) { Trace_orig(x, y, size, r, g, b, a, kind); return; }
 
@@ -818,7 +822,7 @@ static void Blips_hook(float a)
 {
     if (Poly && ToRadar) {
         if (!inHud) UpdateGps(false);  // метку ставят в меню - строим сразу
-        DrawRoute();                   // линия под значками
+        if (!inHud || radarShown) DrawRoute();   // линия под значками
     }
     inBlips = true; Blips_orig(a); inBlips = false;
 }
@@ -829,8 +833,10 @@ static void Hud_hook()
     UpdateTilt();
     if (Poly && ToRadar) UpdateGps(true);
 
+    iconSeen = false;
     inHud = true; Hud_orig(); inHud = false;
-    if (Poly && ToRadar) DrawDistance();
+    radarShown = iconSeen;   // ни одного видимого значка - радара на экране нет
+    if (radarShown && Poly && ToRadar) DrawDistance();
 }
 
 #define HOOK(name, fn, orig) do { void* p = (void*)aml->GetSym(game, name); \
