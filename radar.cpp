@@ -1,8 +1,8 @@
-// Radar3D 2.0: наклон миникарты. GTA SA 2.00, 32 бита
+// Radar3D 2.3: наклон миникарты. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <stdint.h>
 
-MYMOD(my.gtasa.radar3d, Radar3D, 2.0, Me)
+MYMOD(my.gtasa.radar3d, Radar3D, 2.3, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.40f   // наклон, когда стоим: 0 - нет
@@ -14,6 +14,7 @@ NEEDGAME(com.rockstargames.gtasa)
 
 #define LIFT 0.18f        // толщина значка (доля его высоты): 0 - плоский
 #define ICON_SHADOW 0.20f // сдвиг тени значка (доля его высоты)
+#define MENU_3D 1         // объёмные значки на большой карте: 0 - выключить
 #define LAYERS 5          // слоёв в боковой грани значка
 
 // цвета в формате CRGBA: младший байт - красный, старший - прозрачность
@@ -28,6 +29,7 @@ struct Vec2 { float x, y; };
 // эту функцию только вызываем: игра встроила её код в отрисовку, хук на неё не действует
 static void (*ToScreen)(Vec2*, const Vec2*);
 
+static bool mapDrawn = false; // в этом кадре игра рисовала карту радара
 static bool inHud = false;    // сейчас рисуется радар на экране (не карта в меню)
 static bool inPoly = false;   // сейчас рисуется кусок карты
 static bool inBlips = false;  // сейчас рисуются значки
@@ -105,7 +107,7 @@ static int Clip_hook(Vec2* out, const Vec2* in)
 }
 
 static void (*Section_orig)(int, int, int);
-static void Section_hook(int a, int b, int c) { inPoly = inHud; Section_orig(a, b, c); inPoly = false; }
+static void Section_hook(int a, int b, int c) { if (inHud) mapDrawn = true; inPoly = inHud; Section_orig(a, b, c); inPoly = false; }
 
 static void (*Area_orig)(const void*, const void*, bool);
 static void Area_hook(const void* rect, const void* col, bool f) { inPoly = inHud; Area_orig(rect, col, f); inPoly = false; }
@@ -218,6 +220,7 @@ static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 {
 
     if (inHud) spriteScale = TiltIcon(x, y);
+    else if (MENU_3D && inBlips) spriteScale = 1;   // в меню без наклона: метки остаются на местах
     Sprite_orig(id, x, y, a);
     spriteScale = 0;
 
@@ -227,9 +230,10 @@ static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 static void (*Rot_orig)(void*, float, float, float, float, const uint32_t*);
 static void Rot_hook(void* s, float x, float y, float ang, float size, const uint32_t* col)
 {
-    if (!inHud) { Rot_orig(s, x, y, ang, size, col); return; }
+    bool menu = MENU_3D && !inHud && inBlips;
+    if (!inHud && !menu) { Rot_orig(s, x, y, ang, size, col); return; }
 
-    size *= TiltIcon(x, y);
+    if (inHud) size *= TiltIcon(x, y);
     uint32_t color = *col, shade = Shade(color), side = Side(color);
     float d = 2 * size * ICON_SHADOW, h = 2 * size * LIFT;
     Rot_orig(s, x + d, y + d * 0.6f, ang, size, &shade);
@@ -243,9 +247,10 @@ static void Rot_hook(void* s, float x, float y, float ang, float size, const uin
 static void (*Trace_orig)(float, float, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t);
 static void Trace_hook(float x, float y, uint32_t size, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t kind)
 {
-    if (!inHud) { Trace_orig(x, y, size, r, g, b, a, kind); return; }
+    bool menu = MENU_3D && !inHud && inBlips;
+    if (!inHud && !menu) { Trace_orig(x, y, size, r, g, b, a, kind); return; }
 
-    size = (uint32_t)(size * TiltIcon(x, y) + 0.5f);
+    if (inHud) size = (uint32_t)(size * TiltIcon(x, y) + 0.5f);
     float d = 2 * size * ICON_SHADOW, h = 2 * size * LIFT;
     Trace_orig(x + d, y + d * 0.6f, size, 0, 0, 0, a / 2, kind);
     for (int i = 0; i < LAYERS; i++)
@@ -260,7 +265,7 @@ static void DrawHouses();
 static void (*Blips_orig)(float);
 static void Blips_hook(float a)
 {
-    if (HOUSES && inHud) DrawHouses();
+    if (HOUSES && inHud && mapDrawn) DrawHouses();
     inBlips = true; Blips_orig(a); inBlips = false;
 
 }
@@ -274,7 +279,8 @@ static void (*Rect_orig)(void*, const Rect*, const uint32_t*);
 static void Rect_hook(void* s, const Rect* in, const uint32_t* col)
 {
     Frame f;
-    if (!inHud || !GetFrame(f)) { Rect_orig(s, in, col); return; }
+    bool menuIcon = !inHud && spriteScale > 0;
+    if (!menuIcon && (!inHud || !GetFrame(f))) { Rect_orig(s, in, col); return; }
     Rect r = *in;
     if (spriteScale > 0) {
         float mx = (r.x1 + r.x2) / 2, my = (r.y1 + r.y2) / 2;
@@ -337,11 +343,13 @@ static const float* Pos(const uint8_t* e)
 
 // --- коробки зданий ---
 
-#define HOUSE_H 0.7f      // множитель высоты домов
-#define HOUSE_SIZE 0.65f  // ширина домов: меньше - лучше видно дороги
-#define HOUSE_ALPHA 0xA0  // непрозрачность домов: 0x00 - невидимы, 0xFF - сплошные
+#define HOUSE_H 1.0f      // множитель высоты домов
+#define BIG_SIZE 0.6f     // то же для зданий шире 60 м
+#define HOUSE_SIZE 0.75f  // ширина домов: меньше - лучше видно дороги
+#define EDGE 1.2f         // толщина светлой кромки крыши в пикселях: 0 - без кромки
+#define HOUSE_ALPHA 0xC8  // непрозрачность домов: 0x00 - невидимы, 0xFF - сплошные
 #define MAX_HOUSES 96
-#define MAX_UP 0.22f      // самый высокий дом: доля половины высоты радара
+#define MAX_UP 0.30f      // самый высокий дом: доля половины высоты радара
 
 static void (*WorldToRadar)(Vec2*, const Vec2*);
 static void (*Quad)(float, float, float, float, float, float, float, float, const uint32_t*);
@@ -363,7 +371,10 @@ static bool MakeHouse(const Frame& f, uint8_t* e, float ppm, House& h)
     const float* box = ColModelOf(e);
     if (!box) return false;
     float w = box[3] - box[0], l = box[4] - box[1], tall = box[5] - box[2];
-    if (tall < 4 || w < 3 || l < 3 || w > 60 || l > 60) return false;   // столбы, мелочь, куски карты
+    if (tall < 4 || w < 3 || l < 3 || w > 150 || l > 150) return false;  // столбы, мелочь, куски карты
+    bool big = w > 60 || l > 60;
+    if (big && tall < 12) return false;                                 // широкое и низкое - это земля
+    float size = big ? BIG_SIZE : HOUSE_SIZE;
 
     const uint8_t* m = *(const uint8_t* const*)(e + 0x14);
     float rx, ry, fx, fy;                       // оси объекта: вправо и вперёд
@@ -382,8 +393,8 @@ static bool MakeHouse(const Frame& f, uint8_t* e, float ppm, House& h)
     Vec2 flat[4];
     for (int k = 0; k < 4; k++) {
         float mx = (box[0] + box[3]) / 2, my = (box[1] + box[4]) / 2;   // сужаем вокруг середины
-        float lx = mx + ((k == 1 || k == 2) ? w : -w) / 2 * HOUSE_SIZE;
-        float ly = my + (k >= 2 ? l : -l) / 2 * HOUSE_SIZE;
+        float lx = mx + ((k == 1 || k == 2) ? w : -w) / 2 * size;
+        float ly = my + (k >= 2 ? l : -l) / 2 * size;
         Vec2 world = { p[0] + rx * lx + fx * ly, p[1] + ry * lx + fy * ly }, radar;
         WorldToRadar(&radar, &world);
         // углы за краем прижимаем к видимому краю карты (те же линии, что в Clip_hook)
@@ -484,6 +495,13 @@ static void DrawHouses()
             Face(h.base[k], h.base[next], h.roof[next], h.roof[k], k % 2 ? Glass(0x6E645Fu) : Glass(0x8C827Du));
         }
         Face(h.roof[0], h.roof[1], h.roof[2], h.roof[3], Glass(0xC3BCB9u));
+        for (int k = 0; EDGE > 0 && k < 4; k++) {     // кромка: тонкая полоса вдоль каждой стороны крыши
+            Vec2 a = h.roof[k], b = h.roof[(k + 1) % 4];
+            float dx = b.x - a.x, dy = b.y - a.y, len = __builtin_sqrtf(dx*dx + dy*dy);
+            if (len < 3) continue;                    // на крошечных крышах кромка только мешает
+            float ox = -dy / len * EDGE / 2, oy = dx / len * EDGE / 2;
+            Face({a.x - ox, a.y - oy}, {b.x - ox, b.y - oy}, {b.x + ox, b.y + oy}, {a.x + ox, a.y + oy}, 0xFFF2EEEBu);
+        }
     }
 }
 
@@ -492,6 +510,7 @@ static void Hud_hook()
 {
     UpdateTilt();
 
+    mapDrawn = false;
     inHud = true; Hud_orig(); inHud = false;
 
 }
