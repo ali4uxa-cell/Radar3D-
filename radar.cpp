@@ -1,4 +1,4 @@
-// Radar3D 4.8: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 5.0: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 4.8, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 5.0, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -585,6 +585,26 @@ static void Straighten()
     routeN = out;
 }
 
+// Убираем "петлю назад" в начале: если до первой точки надо ехать в одну сторону,
+// а потом сразу разворачиваться, эту точку пропускаем.
+static void TrimStart()
+{
+    int skip = 0;
+    while (skip < routeN) {
+        const Node& a = nodes[route[skip]];
+        bool last = skip + 1 >= routeN;
+        float nx = last ? tgtX : nodes[route[skip + 1]].x;
+        float ny = last ? tgtY : nodes[route[skip + 1]].y;
+        float ux = a.x - meX, uy = a.y - meY, vx = nx - a.x, vy = ny - a.y;
+        float len = __builtin_sqrtf((ux*ux + uy*uy) * (vx*vx + vy*vy));
+        if (len < 1.0f || (ux*vx + uy*vy) / len > -0.5f || Dist(meX, meY, nx, ny) > 150.0f ||
+            __builtin_fabsf(a.z - meZ) > 6.0f) break;
+        skip++;
+    }
+    for (int i = skip; skip && i < routeN; i++) route[i - skip] = route[i];
+    routeN -= skip;
+}
+
 // A*: кратчайший путь по всей карте
 static void FindRoute()
 {
@@ -652,6 +672,18 @@ static void FindRoute()
             CutTail();
             RemoveStairs();
             Straighten();
+            TrimStart();
+            // Без дорог (аэродром, поле, двор) не водим кругами: если дорога намного
+            // длиннее прямой и стен на прямой нет, ведём напрямик.
+            float straight = Dist(meX, meY, tgtX, tgtY), len = 0, x = meX, y = meY;
+            for (int i = 0; i < routeN; i++) { len += Dist(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
+            len += Dist(x, y, tgtX, tgtY);
+            bool offRoad = Dist(meX, meY, nodes[road].x, nodes[road].y) > 20.0f ||
+                           Dist(tgtX, tgtY, nodes[goal >= 0 ? goal : road].x, nodes[goal >= 0 ? goal : road].y) > 25.0f;
+            if (offRoad && straight < 700.0f && len > straight * 1.3f) {
+                float from[3] = { meX, meY, meZ + 0.7f }, to[3] = { tgtX, tgtY, meZ + 0.7f };
+                if (!Sight || Sight(from, to, true, false, false, true, false, false, false)) { direct = true; routeN = 0; }
+            }
         }
     }
     free(cost); free(prev); free(heap);
@@ -782,7 +814,7 @@ static void Segment(float x0, float y0, float x1, float y1)
     Vec2 wa = {x0, y0}, wb = {x1, y1}, a, b;
     ToRadar(&a, &wa); ToRadar(&b, &wb);
     {
-        const float m = 0.07f;   // отступ на толщину линии, чтобы она не вылезала за рамку
+        const float m = 0.025f;   // отступ на толщину линии, чтобы она не вылезала за рамку
         const float planes[4][3] = { { -(1 + TILT), TILT, 1 - m * (1 + TILT) }, { 1 + TILT, TILT, 1 - m * (1 + TILT) },
                                      { 0, 1, 1 / (1 + 2 * TILT) - m }, { 0, -1, 1 - m } };
         float t0 = 0, t1 = 1;
@@ -833,7 +865,7 @@ static void Corner(float& x, float& y, float bx, float by, float cx, float cy)
 
 static void DrawRoute()
 {
-    if (!hasTarget || routeN - routeFrom < 1) return;
+    if (!hasTarget || gpsState != 1) return;
     // от игрока к дороге, по дорогам, потом от дороги к самой метке
     float x = meX, y = meY;
     for (int i = Ahead(); i < routeN; i++) {
