@@ -1,17 +1,8 @@
-// Radar3D 1.8: наклон миникарты. GTA SA 2.00, 32 бита
+// Radar3D 2.0: наклон миникарты. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <stdint.h>
-#include <stdio.h>
 
-// журнал: последняя строка показывает, на каком шаге игра вылетела
-#define LOG_PATH "/sdcard/Android/data/com.rockstargames.gtasa/files/radar3d_log.txt"
-static FILE* logFile;
-static int hudFrames;
-#define STEP(...) do { if (logFile && (hudFrames <= 3 || hudFrames == 600)) { fprintf(logFile, __VA_ARGS__); fputc('\n', logFile); fflush(logFile); } } while (0)
-
-#include <stdio.h>
-
-MYMOD(my.gtasa.radar3d, Radar3D, 1.8, Me)
+MYMOD(my.gtasa.radar3d, Radar3D, 2.0, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.40f   // наклон, когда стоим: 0 - нет
@@ -225,11 +216,11 @@ static float TiltIcon(float& x, float& y)
 static void (*Sprite_orig)(uint16_t, float, float, uint8_t);
 static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 {
-    STEP("icon %d: start", id);
+
     if (inHud) spriteScale = TiltIcon(x, y);
     Sprite_orig(id, x, y, a);
     spriteScale = 0;
-    STEP("icon: done");
+
 }
 
 // CRGBA у игры передаётся указателем, хотя в имени функции он "по значению"
@@ -237,7 +228,7 @@ static void (*Rot_orig)(void*, float, float, float, float, const uint32_t*);
 static void Rot_hook(void* s, float x, float y, float ang, float size, const uint32_t* col)
 {
     if (!inHud) { Rot_orig(s, x, y, ang, size, col); return; }
-    STEP("arrow: start");
+
     size *= TiltIcon(x, y);
     uint32_t color = *col, shade = Shade(color), side = Side(color);
     float d = 2 * size * ICON_SHADOW, h = 2 * size * LIFT;
@@ -245,7 +236,7 @@ static void Rot_hook(void* s, float x, float y, float ang, float size, const uin
     for (int i = 0; i < LAYERS; i++)
         Rot_orig(s, x, y - h * i / LAYERS, ang, size, &side);
     Rot_orig(s, x, y - h, ang, size, &color);
-    STEP("arrow: done");
+
 }
 
 // квадратные и треугольные метки (цели, люди, машины) игра рисует отдельной функцией
@@ -253,14 +244,14 @@ static void (*Trace_orig)(float, float, uint32_t, uint8_t, uint8_t, uint8_t, uin
 static void Trace_hook(float x, float y, uint32_t size, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t kind)
 {
     if (!inHud) { Trace_orig(x, y, size, r, g, b, a, kind); return; }
-    STEP("square: start");
+
     size = (uint32_t)(size * TiltIcon(x, y) + 0.5f);
     float d = 2 * size * ICON_SHADOW, h = 2 * size * LIFT;
     Trace_orig(x + d, y + d * 0.6f, size, 0, 0, 0, a / 2, kind);
     for (int i = 0; i < LAYERS; i++)
         Trace_orig(x, y - h * i / LAYERS, size, r / 4, g / 4, b / 4, a, kind);
     Trace_orig(x, y - h, size, r, g, b, a, kind);
-    STEP("square: done");
+
 }
 
 #define HOUSES 1          // 0 - выключить дома
@@ -269,10 +260,9 @@ static void DrawHouses();
 static void (*Blips_orig)(float);
 static void Blips_hook(float a)
 {
-    if (HOUSES && inHud) { STEP("houses: start"); DrawHouses(); STEP("houses: done"); }
-    STEP("blips: start");
+    if (HOUSES && inHud) DrawHouses();
     inBlips = true; Blips_orig(a); inBlips = false;
-    STEP("blips: done");
+
 }
 
 struct Rect { float x1, y1, x2, y2; };
@@ -330,10 +320,9 @@ static void UpdateTilt()
     TILT += (BASE_TILT + SPEED_TILT * k - TILT) * 0.04f;
 }
 
-// --- проверка: пишем здания рядом с игроком в файл ---
+// --- здания из пула игры ---
 // раскладка по AML PSDK для SA 2.00 (32 бита): CEntity занимает 0x3C байт
 #define BUILDING_SIZE 0x3C
-#define DUMP_PATH "/sdcard/Android/data/com.rockstargames.gtasa/files/radar3d_buildings.txt"
 
 struct Pool { uint8_t* objects; uint8_t* flags; int size; };
 static Pool** Buildings;
@@ -346,44 +335,13 @@ static const float* Pos(const uint8_t* e)
     return (const float*)(m ? m + 0x30 : e + 0x04);
 }
 
-static void DumpBuildings()
-{
-    static int frame = 0;
-    if (++frame < 300) return;                 // примерно раз в 5-10 секунд
-    frame = 0;
-    if (!Buildings || !*Buildings || !ColModelOf || !Ped) return;
-    const uint8_t* player = (const uint8_t*)Ped(-1);
-    if (!player) return;
-    FILE* f = fopen(DUMP_PATH, "w");
-    if (!f) return;
-
-    Pool* pool = *Buildings;
-    const float* me = Pos(player);
-    fprintf(f, "pool size=%d, player %.1f %.1f %.1f\n", pool->size, me[0], me[1], me[2]);
-    int used = 0, shown = 0;
-    for (int i = 0; i < pool->size; i++) {
-        if (pool->flags[i] & 0x80) continue;   // пустой слот
-        used++;
-        uint8_t* e = pool->objects + i * BUILDING_SIZE;
-        const float* p = Pos(e);
-        float dx = p[0] - me[0], dy = p[1] - me[1];
-        if (dx*dx + dy*dy > 80.0f * 80.0f || shown >= 60) continue;
-        const float* box = ColModelOf(e);
-        if (!box) continue;
-        fprintf(f, "model=%d area=%d pos %.1f %.1f %.1f  min %.1f %.1f %.1f  max %.1f %.1f %.1f\n",
-                *(const int16_t*)(e + 0x26), e[0x33], p[0], p[1], p[2],
-                box[0], box[1], box[2], box[3], box[4], box[5]);
-        shown++;
-    }
-    fprintf(f, "used=%d shown=%d\n", used, shown);
-    fclose(f);
-}
-
 // --- коробки зданий ---
 
-#define HOUSE_H 1.0f      // множитель высоты домов
+#define HOUSE_H 0.7f      // множитель высоты домов
+#define HOUSE_SIZE 0.65f  // ширина домов: меньше - лучше видно дороги
+#define HOUSE_ALPHA 0xA0  // непрозрачность домов: 0x00 - невидимы, 0xFF - сплошные
 #define MAX_HOUSES 96
-#define MAX_UP 0.35f      // самый высокий дом: доля половины высоты радара
+#define MAX_UP 0.22f      // самый высокий дом: доля половины высоты радара
 
 static void (*WorldToRadar)(Vec2*, const Vec2*);
 static void (*Quad)(float, float, float, float, float, float, float, float, const uint32_t*);
@@ -400,10 +358,12 @@ static void Face(Vec2 a, Vec2 b, Vec2 c, Vec2 d, uint32_t col)
 
 static bool MakeHouse(const Frame& f, uint8_t* e, float ppm, House& h)
 {
+    int model = *(const int16_t*)(e + 0x26);
+    if (model >= 615 && model <= 904) return false;   // деревья, кусты, камни
     const float* box = ColModelOf(e);
     if (!box) return false;
     float w = box[3] - box[0], l = box[4] - box[1], tall = box[5] - box[2];
-    if (tall < 3 || w < 2 || l < 2 || w > 120 || l > 120) return false; // мелочь и куски земли
+    if (tall < 4 || w < 3 || l < 3 || w > 60 || l > 60) return false;   // столбы, мелочь, куски карты
 
     const uint8_t* m = *(const uint8_t* const*)(e + 0x14);
     float rx, ry, fx, fy;                       // оси объекта: вправо и вперёд
@@ -421,8 +381,9 @@ static bool MakeHouse(const Frame& f, uint8_t* e, float ppm, House& h)
     h.y = 0;
     Vec2 flat[4];
     for (int k = 0; k < 4; k++) {
-        float lx = (k == 1 || k == 2) ? box[3] : box[0];
-        float ly = k >= 2 ? box[4] : box[1];
+        float mx = (box[0] + box[3]) / 2, my = (box[1] + box[4]) / 2;   // сужаем вокруг середины
+        float lx = mx + ((k == 1 || k == 2) ? w : -w) / 2 * HOUSE_SIZE;
+        float ly = my + (k >= 2 ? l : -l) / 2 * HOUSE_SIZE;
         Vec2 world = { p[0] + rx * lx + fx * ly, p[1] + ry * lx + fy * ly }, radar;
         WorldToRadar(&radar, &world);
         // углы за краем прижимаем к видимому краю карты (те же линии, что в Clip_hook)
@@ -451,6 +412,8 @@ static bool MakeHouse(const Frame& f, uint8_t* e, float ppm, House& h)
         h.roof[k] = { h.base[k].x, h.base[k].y - up * Depth(f, h.base[k].y) };
     return true;
 }
+
+static uint32_t Glass(uint32_t rgb) { return ((uint32_t)HOUSE_ALPHA << 24) | rgb; }
 
 static void DrawHouses()
 {
@@ -483,12 +446,9 @@ static void DrawHouses()
             for (int k = 0; k < n; k++) if (dist[k] > worst) worst = dist[k];
             if (d2 >= worst) continue;
         }
-        STEP("house %d model %d", i, *(const int16_t*)(e + 0x26));
+
         House h;
-        bool ok = MakeHouse(f, e, ppm, h);
-        const float* bb = ColModelOf(e);
-        if (bb) STEP("  size %.1f %.1f %.1f %s", bb[3]-bb[0], bb[4]-bb[1], bb[5]-bb[2], ok ? "ok" : "skip");
-        if (!ok) continue;
+        if (!MakeHouse(f, e, ppm, h)) continue;
         int slot = n;
         if (n < MAX_HOUSES) n++;
         else {                                        // мест нет: заменяем самый далёкий дом
@@ -505,8 +465,10 @@ static void DrawHouses()
         list[k] = h;
     }
 
-    STEP("draw %d houses", n);
-    if (n && RenderState) RenderState(1, nullptr);    // 1 - текстура: коробки рисуем без неё
+    if (n && RenderState) {
+        RenderState(1, nullptr);          // 1 - текстура: коробки рисуем без неё
+        RenderState(12, (void*)1);        // 12 - прозрачность по цвету вершин
+    }
 
     for (int i = 0; i < n; i++) {
         const House& h = list[i];
@@ -519,23 +481,19 @@ static void DrawHouses()
             }
         for (int a = 0; a < 4; a++) {
             int k = order[a], next = (k + 1) % 4;
-            Face(h.base[k], h.base[next], h.roof[next], h.roof[k], k % 2 ? 0xFF6E645Fu : 0xFF8C827Du);
+            Face(h.base[k], h.base[next], h.roof[next], h.roof[k], k % 2 ? Glass(0x6E645Fu) : Glass(0x8C827Du));
         }
-        Face(h.roof[0], h.roof[1], h.roof[2], h.roof[3], 0xFFC3BCB9u);
+        Face(h.roof[0], h.roof[1], h.roof[2], h.roof[3], Glass(0xC3BCB9u));
     }
 }
 
 static void (*Hud_orig)();
 static void Hud_hook()
 {
-    hudFrames++;
-    STEP("frame %d: dump", hudFrames);
-    DumpBuildings();
-    STEP("tilt");
     UpdateTilt();
-    STEP("radar: start");
+
     inHud = true; Hud_orig(); inHud = false;
-    STEP("radar: done");
+
 }
 
 #define HOOK(name, fn, orig) do { void* p = (void*)aml->GetSym(game, name); \
@@ -545,8 +503,6 @@ ON_MOD_LOAD()
 {
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
-    logFile = fopen(LOG_PATH, "w");
-    if (logFile) { fputs("mod loaded\n", logFile); fflush(logFile); }
     ToScreen = (void (*)(Vec2*, const Vec2*))aml->GetSym(game, "_ZN6CRadar32TransformRadarPointToScreenSpaceER9CVector2DRKS0_");
     if (!ToScreen) return;
     Ped = (void* (*)(int))aml->GetSym(game, "_Z13FindPlayerPedi");
