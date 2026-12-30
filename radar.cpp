@@ -1,4 +1,4 @@
-// Radar3D 1.7: наклон миникарты. GTA SA 2.00, 32 бита
+// Radar3D 1.8: наклон миникарты. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -7,11 +7,11 @@
 #define LOG_PATH "/sdcard/Android/data/com.rockstargames.gtasa/files/radar3d_log.txt"
 static FILE* logFile;
 static int hudFrames;
-#define STEP(...) do { if (logFile && hudFrames <= 3) { fprintf(logFile, __VA_ARGS__); fputc('\n', logFile); fflush(logFile); } } while (0)
+#define STEP(...) do { if (logFile && (hudFrames <= 3 || hudFrames == 600)) { fprintf(logFile, __VA_ARGS__); fputc('\n', logFile); fflush(logFile); } } while (0)
 
 #include <stdio.h>
 
-MYMOD(my.gtasa.radar3d, Radar3D, 1.7, Me)
+MYMOD(my.gtasa.radar3d, Radar3D, 1.8, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.40f   // наклон, когда стоим: 0 - нет
@@ -225,21 +225,27 @@ static float TiltIcon(float& x, float& y)
 static void (*Sprite_orig)(uint16_t, float, float, uint8_t);
 static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 {
+    STEP("icon %d: start", id);
     if (inHud) spriteScale = TiltIcon(x, y);
     Sprite_orig(id, x, y, a);
     spriteScale = 0;
+    STEP("icon: done");
 }
 
-static void (*Rot_orig)(void*, float, float, float, float, uint32_t);
-static void Rot_hook(void* s, float x, float y, float ang, float size, uint32_t col)
+// CRGBA у игры передаётся указателем, хотя в имени функции он "по значению"
+static void (*Rot_orig)(void*, float, float, float, float, const uint32_t*);
+static void Rot_hook(void* s, float x, float y, float ang, float size, const uint32_t* col)
 {
     if (!inHud) { Rot_orig(s, x, y, ang, size, col); return; }
+    STEP("arrow: start");
     size *= TiltIcon(x, y);
+    uint32_t color = *col, shade = Shade(color), side = Side(color);
     float d = 2 * size * ICON_SHADOW, h = 2 * size * LIFT;
-    Rot_orig(s, x + d, y + d * 0.6f, ang, size, Shade(col));
+    Rot_orig(s, x + d, y + d * 0.6f, ang, size, &shade);
     for (int i = 0; i < LAYERS; i++)
-        Rot_orig(s, x, y - h * i / LAYERS, ang, size, Side(col));
-    Rot_orig(s, x, y - h, ang, size, col);
+        Rot_orig(s, x, y - h * i / LAYERS, ang, size, &side);
+    Rot_orig(s, x, y - h, ang, size, &color);
+    STEP("arrow: done");
 }
 
 // квадратные и треугольные метки (цели, люди, машины) игра рисует отдельной функцией
@@ -247,12 +253,14 @@ static void (*Trace_orig)(float, float, uint32_t, uint8_t, uint8_t, uint8_t, uin
 static void Trace_hook(float x, float y, uint32_t size, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t kind)
 {
     if (!inHud) { Trace_orig(x, y, size, r, g, b, a, kind); return; }
+    STEP("square: start");
     size = (uint32_t)(size * TiltIcon(x, y) + 0.5f);
     float d = 2 * size * ICON_SHADOW, h = 2 * size * LIFT;
     Trace_orig(x + d, y + d * 0.6f, size, 0, 0, 0, a / 2, kind);
     for (int i = 0; i < LAYERS; i++)
         Trace_orig(x, y - h * i / LAYERS, size, r / 4, g / 4, b / 4, a, kind);
     Trace_orig(x, y - h, size, r, g, b, a, kind);
+    STEP("square: done");
 }
 
 #define HOUSES 1          // 0 - выключить дома
@@ -477,7 +485,10 @@ static void DrawHouses()
         }
         STEP("house %d model %d", i, *(const int16_t*)(e + 0x26));
         House h;
-        if (!MakeHouse(f, e, ppm, h)) continue;
+        bool ok = MakeHouse(f, e, ppm, h);
+        const float* bb = ColModelOf(e);
+        if (bb) STEP("  size %.1f %.1f %.1f %s", bb[3]-bb[0], bb[4]-bb[1], bb[5]-bb[2], ok ? "ok" : "skip");
+        if (!ok) continue;
         int slot = n;
         if (n < MAX_HOUSES) n++;
         else {                                        // мест нет: заменяем самый далёкий дом
