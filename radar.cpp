@@ -1,4 +1,4 @@
-// Radar3D 4.3: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 4.5: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 4.3, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 4.5, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -57,13 +57,17 @@ static bool GetFrame(Frame& f)
     return f.rx >= 1.0f && f.ry >= 1.0f;
 }
 
+static float WIDE = 1.4f;   // Width в ini: 1 - квадрат, больше - прямоугольник
+// растягиваем вправо: левый край радара остаётся на месте
+static float WideX(const Frame& f, float x) { return f.cx + (WIDE - 1.0f) * f.rx + (x - f.cx) * WIDE; }
+
 // игрок остаётся в центре, даль (верх) сужается, ближнее (низ) растягивается
 static void Tilt(const Frame& f, float& x, float& y)
 {
     float u = (x - f.cx) / f.rx, v = (y - f.cy) / f.ry;
     float d = 1.0f - TILT * v;
     if (d < 0.3f) d = 0.3f;
-    x = f.cx + u * (1.0f + TILT) / d * f.rx;
+    x = WideX(f, f.cx + u * (1.0f + TILT) / d * f.rx);
     y = f.cy + v * (1.0f + TILT) / d * f.ry * FLAT;
 }
 
@@ -225,11 +229,12 @@ static float TiltIcon(float& x, float& y)
     }
     Tilt(f, x, y);
     // за рамкой: возвращаем на край по лучу от игрока, направление не меняется
-    float ku = (x - f.cx) / f.rx, kv = (y - f.cy) / (f.ry * FLAT);
+    float mid = WideX(f, f.cx);
+    float ku = (x - mid) / (f.rx * WIDE), kv = (y - f.cy) / (f.ry * FLAT);
     if (ku < 0) ku = -ku;
     if (kv < 0) kv = -kv;
     float k = ku > kv ? ku : kv;
-    if (k > 1) { x = f.cx + (x - f.cx) / k; y = f.cy + (y - f.cy) / k; }
+    if (k > 1) { x = mid + (x - mid) / k; y = f.cy + (y - f.cy) / k; }
     return Depth(f, y);
 }
 
@@ -312,6 +317,8 @@ static void Rect_hook(void* s, const Rect* in, const uint32_t* col)
         if (cornerX && cornerY && Abs(r.x2 - r.x1) < 1.6f * f.rx && Abs(r.y2 - r.y1) < 1.6f * f.ry) {
             r.y1 = f.cy + (r.y1 - f.cy) * FLAT;
             r.y2 = f.cy + (r.y2 - f.cy) * FLAT;
+            r.x1 = WideX(f, r.x1);
+            r.x2 = WideX(f, r.x2);
             if (SHADOW > 0 && (r.y1 + r.y2) / 2 > f.cy) {   // тень только под нижней половиной
                 Rect sh = r;
                 sh.y1 += SHADOW * f.ry; sh.y2 += SHADOW * f.ry;
@@ -507,12 +514,14 @@ static void RemoveStairs()
             const Node& s = nodes[route[i]];
             float dx = c.x - s.x, dy = c.y - s.y, chord = __builtin_sqrtf(dx*dx + dy*dy);
             bool close = chord > 1.0f;
+            float worst = 0;
             for (int k = i + 1; close && k < j; k++) {
                 const Node& p = nodes[route[k]];
                 float off = __builtin_fabsf((p.x - s.x) * dy - (p.y - s.y) * dx) / chord;
+                if (off > worst) worst = off;
                 if (off > maxOff || __builtin_fabsf(p.z - s.z) > 6.0f) close = false;
             }
-            if (close && turns >= 3) next = j;
+            if (close && (turns >= 3 || (turns == 2 && worst <= 12.0f))) next = j;
         }
         i = next;
     }
@@ -699,9 +708,20 @@ static void Line(float ax, float ay, float bx, float by, float w, uint32_t color
     float dx = bx - ax, dy = by - ay, len = __builtin_sqrtf(dx*dx + dy*dy);
     if (len < 0.01f) return;
     dx *= w / len; dy *= w / len;
-    ax -= dx * 0.5f; ay -= dy * 0.5f; bx += dx * 0.5f; by += dy * 0.5f;   // чтобы не было щелей на поворотах
+    dx *= 0.5f; dy *= 0.5f;                   // w - полная ширина линии
     Poly(ax - dy, ay + dx, ax + dy, ay - dx, bx - dy, by + dx, bx + dy, by - dx, &color);
 }
+
+// круглый стык (восьмиугольник), чтобы на поворотах не было зубцов и щелей
+static void Dot(float x, float y, float w, uint32_t color)
+{
+    const float r = w * 0.5f, a = r * 0.383f, b = r * 0.924f;
+    Poly(x - a, y - b, x + a, y - b, x - b, y - a, x + b, y - a, &color);
+    Poly(x - b, y - a, x + b, y - a, x - b, y + a, x + b, y + a, &color);
+    Poly(x - b, y + a, x + b, y + a, x - a, y + b, x + a, y + b, &color);
+}
+
+static bool smoothMap = true;   // SmoothMap в ini: 0 - старая линия из квадратиков на большой карте
 
 // На большой карте линию кладём квадратиками в координатах мира через функцию игры,
 // которой она рисует районы банд: сдвиг и масштаб карты игра учитывает сама.
@@ -723,7 +743,16 @@ static void MapSegment(float x0, float y0, float x1, float y1)
 // отрезок в мировых координатах; на радаре режется точно по рамке
 static void Segment(float x0, float y0, float x1, float y1)
 {
-    if (!inHud) { MapSegment(x0, y0, x1, y1); return; }   // большая карта
+    if (!inHud) {                                          // большая карта
+        if (!smoothMap) { MapSegment(x0, y0, x1, y1); return; }
+        Vec2 w0 = {x0, y0}, w1 = {x1, y1}, w2 = {x0 + 22.0f, y0}, r0, r1, r2, p, q, o;
+        ToRadar(&r0, &w0); ToRadar(&r1, &w1); ToRadar(&r2, &w2);
+        ToScreen(&p, &r0); ToScreen(&q, &r1); ToScreen(&o, &r2);
+        float w = Dist(p.x, p.y, o.x, o.y);                // 22 м мира в пикселях
+        Line(p.x, p.y, q.x, q.y, w, 0xFF1E1EDCu);
+        Dot(q.x, q.y, w, 0xFF1E1EDCu);
+        return;
+    }
     Vec2 wa = {x0, y0}, wb = {x1, y1}, a, b;
     ToRadar(&a, &wa); ToRadar(&b, &wb);
     {
@@ -748,7 +777,32 @@ static void Segment(float x0, float y0, float x1, float y1)
     Frame f;
     if (!GetFrame(f)) return;
     lastRx = f.rx; Tilt(f, p.x, p.y); Tilt(f, q.x, q.y);
-    Line(p.x, p.y, q.x, q.y, lastRx * 0.045f, 0xFF1E1EDCu);
+    float w = lastRx * 0.045f;
+    Line(p.x, p.y, q.x, q.y, w, 0xFF1E1EDCu);
+    Dot(q.x, q.y, w, 0xFF1E1EDCu);
+}
+
+// Поворот в точке b рисуем дугой. (x, y) - где кончилась нарисованная линия.
+static void Corner(float& x, float& y, float bx, float by, float cx, float cy)
+{
+    float in = Dist(x, y, bx, by), out = Dist(bx, by, cx, cy);
+    float r = 12.0f;                          // радиус скругления, м
+    if (r > in) r = in;
+    if (r > out * 0.5f) r = out * 0.5f;
+    float cross = (bx - x) * (cy - by) - (by - y) * (cx - bx);
+    float ahead = (bx - x) * (cx - bx) + (by - y) * (cy - by);
+    bool straight = ahead > 0 && __builtin_fabsf(cross) < 0.15f * in * out;
+    if (r < 0.5f || straight) { Segment(x, y, bx, by); x = bx; y = by; return; }
+    float px = bx + (x - bx) * r / in, py = by + (y - by) * r / in;
+    float qx = bx + (cx - bx) * r / out, qy = by + (cy - by) * r / out;
+    Segment(x, y, px, py);
+    x = px; y = py;
+    for (int k = 1; k <= 4; k++) {
+        float t = k / 4.0f, u = 1 - t;
+        float nx = u*u*px + 2*u*t*bx + t*t*qx, ny = u*u*py + 2*u*t*by + t*t*qy;
+        Segment(x, y, nx, ny);
+        x = nx; y = ny;
+    }
 }
 
 static void DrawRoute()
@@ -756,7 +810,12 @@ static void DrawRoute()
     if (!hasTarget || routeN - routeFrom < 1) return;
     // от игрока к дороге, по дорогам, потом от дороги к самой метке
     float x = meX, y = meY;
-    for (int i = Ahead(); i < routeN; i++) { Segment(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
+    for (int i = Ahead(); i < routeN; i++) {
+        const Node& n = nodes[route[i]];
+        float cx = i + 1 < routeN ? nodes[route[i + 1]].x : tgtX;
+        float cy = i + 1 < routeN ? nodes[route[i + 1]].y : tgtY;
+        Corner(x, y, n.x, n.y, cx, cy);
+    }
     Segment(x, y, tgtX, tgtY);
 }
 
@@ -814,7 +873,7 @@ static void DrawDistance()
     if (gpsState != 1) strcpy(s, "E1");                       // дороги не прочитались
     else if (d >= 1000) snprintf(s, sizeof(s), "%.2f km", d / 1000);
     else snprintf(s, sizeof(s), "%d m", (int)d);
-    Text(s, f.cx, f.cy + f.ry * FLAT + f.ry * 0.12f, f.ry * 0.28f * 0.975f);
+    Text(s, WideX(f, f.cx), f.cy + f.ry * FLAT + f.ry * 0.12f, f.ry * 0.28f * 0.975f);
 }
 
 static void (*Blips_orig)(float);
@@ -854,6 +913,10 @@ ON_MOD_LOAD()
     if (!ToScreen) return;
     Ped = (void* (*)(int))aml->GetSym(game, "_Z13FindPlayerPedi");
     Speed = (float* (*)(int))aml->GetSym(game, "_Z15FindPlayerSpeedi");
+    WIDE = cfg->Bind("Width", 1.4f)->GetFloat();
+    if (WIDE < 1.0f) WIDE = 1.0f;
+    if (WIDE > 2.0f) WIDE = 2.0f;
+    smoothMap = cfg->Bind("SmoothMap", true)->GetBool();
     if (cfg->Bind("GPS", true)->GetBool()) {
         traces = (uint8_t*)aml->GetSym(game, "_ZN6CRadar13ms_RadarTraceE");
         ToRadar = (void (*)(Vec2*, const Vec2*))aml->GetSym(game, "_ZN6CRadar35TransformRealWorldPointToRadarSpaceER9CVector2DRKS0_");
