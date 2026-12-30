@@ -1,4 +1,4 @@
-// Radar3D 4.5: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 4.8: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 4.5, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 4.8, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -57,6 +57,8 @@ static bool GetFrame(Frame& f)
     return f.rx >= 1.0f && f.ry >= 1.0f;
 }
 
+static void (*Poly)(float, float, float, float, float, float, float, float, const uint32_t*);
+static float BORDER = 0.035f;  // Border в ini: толщина рамки (доля половины высоты)
 static float WIDE = 1.4f;   // Width в ini: 1 - квадрат, больше - прямоугольник
 // растягиваем вправо: левый край радара остаётся на месте
 static float WideX(const Frame& f, float x) { return f.cx + (WIDE - 1.0f) * f.rx + (x - f.cx) * WIDE; }
@@ -319,11 +321,16 @@ static void Rect_hook(void* s, const Rect* in, const uint32_t* col)
             r.y2 = f.cy + (r.y2 - f.cy) * FLAT;
             r.x1 = WideX(f, r.x1);
             r.x2 = WideX(f, r.x2);
-            if (SHADOW > 0 && (r.y1 + r.y2) / 2 > f.cy) {   // тень только под нижней половиной
-                Rect sh = r;
-                sh.y1 += SHADOW * f.ry; sh.y2 += SHADOW * f.ry;
-                uint32_t black = (*col & 0xFF000000u) / 2 & 0xFF000000u;
-                Rect_orig(s, &sh, &black);
+            if (Poly) {
+                // вместо картинки рамки рисуем две внешние стороны этой четверти
+                float mid = WideX(f, f.cx), t = f.ry * BORDER;
+                float ox = Abs(r.x1 - mid) > Abs(r.x2 - mid) ? r.x1 : r.x2;
+                float oy = Abs(r.y1 - f.cy) > Abs(r.y2 - f.cy) ? r.y1 : r.y2;
+                float ix = ox < mid ? ox + t : ox - t, iy = oy < f.cy ? oy + t : oy - t;
+                uint32_t black = *col & 0xFF000000u;
+                Poly(ox, oy, mid, oy, ox, iy, mid, iy, &black);      // верх или низ
+                Poly(ox, oy, ix, oy, ox, f.cy, ix, f.cy, &black);    // бок
+                return;
             }
         }
     }
@@ -358,7 +365,6 @@ static bool hasTarget;
 static uint8_t* traces;            // CRadar::ms_RadarTrace, по 0x28 байт
 static int* currArea;              // номер помещения, 0 - улица
 static void (*ToRadar)(Vec2*, const Vec2*);
-static void (*Poly)(float, float, float, float, float, float, float, float, const uint32_t*);
 
 static int  (*FOpen)(int, void**, const char*, int);
 static int  (*FRead)(void*, void*, int);
@@ -549,6 +555,36 @@ static void CutTail()
     }
 }
 
+// Мелкие изломы (смена полосы, развязки): точки, что лежат почти на прямой, выкидываем
+static void Straighten()
+{
+    const float maxOff = 7.0f;    // насколько (м) дорога может отходить от прямой
+    if (routeN < 3) return;
+    int out = 0, i = 0;
+    while (i < routeN - 1) {
+        route[out++] = route[i];
+        const Node& s = nodes[route[i]];
+        int next = i + 1;
+        for (int j = i + 2; j < routeN && j <= i + 16; j++) {
+            const Node& e = nodes[route[j]];
+            float dx = e.x - s.x, dy = e.y - s.y, len = dx*dx + dy*dy;
+            if (len < 1.0f || len > 200.0f * 200.0f) break;
+            bool flat = true;
+            for (int k = i + 1; flat && k < j; k++) {
+                const Node& p = nodes[route[k]];
+                float t = ((p.x - s.x) * dx + (p.y - s.y) * dy) / len;
+                if (t < 0 || t > 1 || Dist(p.x, p.y, s.x + dx * t, s.y + dy * t) > maxOff ||
+                    __builtin_fabsf(p.z - (s.z + (e.z - s.z) * t)) > 3.0f) flat = false;
+            }
+            if (!flat) break;
+            next = j;
+        }
+        i = next;
+    }
+    route[out++] = route[routeN - 1];
+    routeN = out;
+}
+
 // A*: кратчайший путь по всей карте
 static void FindRoute()
 {
@@ -576,6 +612,13 @@ static void FindRoute()
         for (int i = 0; i < startN; i++) {      // до дороги по бездорожью "дороже", чем по ней
             int v = starts[i];
             cost[v] = 2.5f * Dist(meX, meY, nodes[v].x, nodes[v].y) + 6.0f * __builtin_fabsf(nodes[v].z - meZ);
+            // едем - дорогу позади считаем дороже, чтобы не звало резко назад
+            float* vel = Speed ? Speed(-1) : nullptr;
+            if (vel) {
+                float sp = __builtin_sqrtf(vel[0]*vel[0] + vel[1]*vel[1]);
+                float dx = nodes[v].x - meX, dy = nodes[v].y - meY, dl = __builtin_sqrtf(dx*dx + dy*dy);
+                if (sp > 0.08f && dl > 1.0f) cost[v] += 60.0f * (1.0f - (dx * vel[0] + dy * vel[1]) / (dl * sp));
+            }
             push(cost[v] + Dist(nodes[v].x, nodes[v].y, nodes[goal].x, nodes[goal].y), v);
         }
         int closest = -1; float closestD = 1e18f;   // запасная цель, если до метки дороги не соединены
@@ -608,13 +651,7 @@ static void FindRoute()
             for (int i = 0; i < routeN / 2; i++) { int t = route[i]; route[i] = route[routeN-1-i]; route[routeN-1-i] = t; }
             CutTail();
             RemoveStairs();
-            // весь путь от игрока намного длиннее прямой до близкой метки - петлю не рисуем
-            float straight = Dist(meX, meY, tgtX, tgtY), len = 0, x = meX, y = meY;
-            for (int i = 0; i < routeN; i++) { len += Dist(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
-            len += Dist(x, y, tgtX, tgtY);
-            direct = routeN > 0 && straight < 450.0f && len > straight * 1.3f && len - straight > 40.0f &&
-                     __builtin_fabsf(nodes[route[routeN - 1]].z - meZ) < 8.0f;
-            if (direct) routeN = 1;
+            Straighten();
         }
     }
     free(cost); free(prev); free(heap);
@@ -700,7 +737,7 @@ static void UpdateGps(bool canArrive)
         }
     }
     if (wait > 0) wait--;
-    if (changed || (wait == 0 && (routeN == 0 || direct || best > 60.0f))) { oldX = tgtX; oldY = tgtY; wait = 45; FindRoute(); }
+    if (changed || (wait == 0 && (routeN == 0 || direct || best > 28.0f))) { oldX = tgtX; oldY = tgtY; wait = 30; FindRoute(); }
 }
 
 static void Line(float ax, float ay, float bx, float by, float w, uint32_t color)
@@ -721,14 +758,12 @@ static void Dot(float x, float y, float w, uint32_t color)
     Poly(x - b, y + a, x + b, y + a, x - a, y + b, x + a, y + b, &color);
 }
 
-static bool smoothMap = true;   // SmoothMap в ini: 0 - старая линия из квадратиков на большой карте
-
 // На большой карте линию кладём квадратиками в координатах мира через функцию игры,
 // которой она рисует районы банд: сдвиг и масштаб карты игра учитывает сама.
 static void MapSegment(float x0, float y0, float x1, float y1)
 {
     if (!Area_orig) return;
-    const float half = 11.0f, step = 7.0f;     // в метрах мира
+    const float half = 9.0f, step = 3.5f;     // в метрах мира
     float dx = x1 - x0, dy = y1 - y0;
     int n = (int)(__builtin_sqrtf(dx*dx + dy*dy) / step) + 1;
     if (n > 1500) n = 1500;
@@ -743,16 +778,7 @@ static void MapSegment(float x0, float y0, float x1, float y1)
 // отрезок в мировых координатах; на радаре режется точно по рамке
 static void Segment(float x0, float y0, float x1, float y1)
 {
-    if (!inHud) {                                          // большая карта
-        if (!smoothMap) { MapSegment(x0, y0, x1, y1); return; }
-        Vec2 w0 = {x0, y0}, w1 = {x1, y1}, w2 = {x0 + 22.0f, y0}, r0, r1, r2, p, q, o;
-        ToRadar(&r0, &w0); ToRadar(&r1, &w1); ToRadar(&r2, &w2);
-        ToScreen(&p, &r0); ToScreen(&q, &r1); ToScreen(&o, &r2);
-        float w = Dist(p.x, p.y, o.x, o.y);                // 22 м мира в пикселях
-        Line(p.x, p.y, q.x, q.y, w, 0xFF1E1EDCu);
-        Dot(q.x, q.y, w, 0xFF1E1EDCu);
-        return;
-    }
+    if (!inHud) { MapSegment(x0, y0, x1, y1); return; }   // большая карта
     Vec2 wa = {x0, y0}, wb = {x1, y1}, a, b;
     ToRadar(&a, &wa); ToRadar(&b, &wb);
     {
@@ -913,14 +939,16 @@ ON_MOD_LOAD()
     if (!ToScreen) return;
     Ped = (void* (*)(int))aml->GetSym(game, "_Z13FindPlayerPedi");
     Speed = (float* (*)(int))aml->GetSym(game, "_Z15FindPlayerSpeedi");
+    BORDER = cfg->Bind("Border", 0.035f)->GetFloat();
+    Poly = (void (*)(float, float, float, float, float, float, float, float, const uint32_t*))aml->GetSym(game, "_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
+    if (BORDER < 0.0f) BORDER = 0.0f;
+    if (BORDER > 0.1f) BORDER = 0.1f;
     WIDE = cfg->Bind("Width", 1.4f)->GetFloat();
     if (WIDE < 1.0f) WIDE = 1.0f;
     if (WIDE > 2.0f) WIDE = 2.0f;
-    smoothMap = cfg->Bind("SmoothMap", true)->GetBool();
     if (cfg->Bind("GPS", true)->GetBool()) {
         traces = (uint8_t*)aml->GetSym(game, "_ZN6CRadar13ms_RadarTraceE");
         ToRadar = (void (*)(Vec2*, const Vec2*))aml->GetSym(game, "_ZN6CRadar35TransformRealWorldPointToRadarSpaceER9CVector2DRKS0_");
-        Poly = (void (*)(float, float, float, float, float, float, float, float, const uint32_t*))aml->GetSym(game, "_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
     }
     cfg->Save();
     FOpen  = (int (*)(int, void**, const char*, int))aml->GetSym(game, "_Z11OS_FileOpen14OSFileDataAreaPPvPKc16OSFileAccessType");
