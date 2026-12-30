@@ -1,9 +1,17 @@
-// Radar3D 1.6: наклон миникарты. GTA SA 2.00, 32 бита
+// Radar3D 1.7: наклон миникарты. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <stdint.h>
 #include <stdio.h>
 
-MYMOD(my.gtasa.radar3d, Radar3D, 1.6, Me)
+// журнал: последняя строка показывает, на каком шаге игра вылетела
+#define LOG_PATH "/sdcard/Android/data/com.rockstargames.gtasa/files/radar3d_log.txt"
+static FILE* logFile;
+static int hudFrames;
+#define STEP(...) do { if (logFile && hudFrames <= 3) { fprintf(logFile, __VA_ARGS__); fputc('\n', logFile); fflush(logFile); } } while (0)
+
+#include <stdio.h>
+
+MYMOD(my.gtasa.radar3d, Radar3D, 1.7, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.40f   // наклон, когда стоим: 0 - нет
@@ -251,7 +259,13 @@ static void Trace_hook(float x, float y, uint32_t size, uint8_t r, uint8_t g, ui
 static void DrawHouses();
 
 static void (*Blips_orig)(float);
-static void Blips_hook(float a) { if (HOUSES && inHud) DrawHouses(); inBlips = true; Blips_orig(a); inBlips = false; }
+static void Blips_hook(float a)
+{
+    if (HOUSES && inHud) { STEP("houses: start"); DrawHouses(); STEP("houses: done"); }
+    STEP("blips: start");
+    inBlips = true; Blips_orig(a); inBlips = false;
+    STEP("blips: done");
+}
 
 struct Rect { float x1, y1, x2, y2; };
 
@@ -461,6 +475,7 @@ static void DrawHouses()
             for (int k = 0; k < n; k++) if (dist[k] > worst) worst = dist[k];
             if (d2 >= worst) continue;
         }
+        STEP("house %d model %d", i, *(const int16_t*)(e + 0x26));
         House h;
         if (!MakeHouse(f, e, ppm, h)) continue;
         int slot = n;
@@ -479,6 +494,7 @@ static void DrawHouses()
         list[k] = h;
     }
 
+    STEP("draw %d houses", n);
     if (n && RenderState) RenderState(1, nullptr);    // 1 - текстура: коробки рисуем без неё
 
     for (int i = 0; i < n; i++) {
@@ -499,7 +515,17 @@ static void DrawHouses()
 }
 
 static void (*Hud_orig)();
-static void Hud_hook() { DumpBuildings(); UpdateTilt(); inHud = true; Hud_orig(); inHud = false; }
+static void Hud_hook()
+{
+    hudFrames++;
+    STEP("frame %d: dump", hudFrames);
+    DumpBuildings();
+    STEP("tilt");
+    UpdateTilt();
+    STEP("radar: start");
+    inHud = true; Hud_orig(); inHud = false;
+    STEP("radar: done");
+}
 
 #define HOOK(name, fn, orig) do { void* p = (void*)aml->GetSym(game, name); \
     if (p) aml->Hook(p, (void*)fn, (void**)&orig); } while (0)
@@ -508,6 +534,8 @@ ON_MOD_LOAD()
 {
     void* game = aml->GetLibHandle("libGTASA.so");
     if (!game) return;
+    logFile = fopen(LOG_PATH, "w");
+    if (logFile) { fputs("mod loaded\n", logFile); fflush(logFile); }
     ToScreen = (void (*)(Vec2*, const Vec2*))aml->GetSym(game, "_ZN6CRadar32TransformRadarPointToScreenSpaceER9CVector2DRKS0_");
     if (!ToScreen) return;
     Ped = (void* (*)(int))aml->GetSym(game, "_Z13FindPlayerPedi");
