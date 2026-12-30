@@ -1,4 +1,4 @@
-// Radar3D 3.8: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 3.9: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 3.8, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 3.9, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -231,12 +231,9 @@ static float TiltIcon(float& x, float& y)
     return Depth(f, y);
 }
 
-static void SpriteAnchor(int, float, float);
-static void PlayerAnchor(float, float);
 static void (*Sprite_orig)(uint16_t, float, float, uint8_t);
 static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 {
-    SpriteAnchor(id, x, y);
 
     if (inHud) spriteScale = TiltIcon(x, y);
     else if (MENU_3D && inBlips) spriteScale = 1;   // в меню без наклона: метки остаются на местах
@@ -249,7 +246,6 @@ static void Sprite_hook(uint16_t id, float x, float y, uint8_t a)
 static void (*Rot_orig)(void*, float, float, float, float, const uint32_t*);
 static void Rot_hook(void* s, float x, float y, float ang, float size, const uint32_t* col)
 {
-    PlayerAnchor(x, y);
     bool menu = MENU_3D && !inHud && inBlips;
     if (!inHud && !menu) { Rot_orig(s, x, y, ang, size, col); return; }
 
@@ -566,7 +562,7 @@ static int Ahead()
     return routeFrom + (t > 0 && onIt && routeFrom + 1 < routeN ? 1 : 0);
 }
 
-static void UpdateGps()
+static void UpdateGps(bool canArrive)
 {
     hasTarget = false;
     uint8_t* ped = (Ped && traces) ? (uint8_t*)Ped(-1) : nullptr;
@@ -595,6 +591,11 @@ static void UpdateGps()
     meX = pos[0]; meY = pos[1]; meZ = pos[2];
     // все помещения игры лежат высоко в небе (z около 1000)
     if ((currArea && *currArea != 0) || meZ > 950.0f) { hasTarget = false; routeN = 0; return; }
+    // ближе 20 метров - приехали: убираем метку и маршрут (не во время меню)
+    if (canArrive && ClearBlip && Dist(meX, meY, tgtX, tgtY) < 20.0f) {
+        ClearBlip(known[keep]); known[keep] = 0;
+        hasTarget = false; routeN = 0; return;
+    }
     if (gpsState != 1) return;
 
     static float oldX, oldY; static int wait;
@@ -619,77 +620,27 @@ static void Line(float ax, float ay, float bx, float by, float w, uint32_t color
     Poly(ax - dy, ay + dx, ax + dy, ay - dx, bx - dy, by + dx, bx + dy, by - dx, &color);
 }
 
-// Мы знаем, где значок в мире и где игра нарисовала его на экране.
-// Карта не повёрнута (север сверху), значит: экран X = ox + k*x, экран Y = oy - k*y.
-struct Anchor { float wx, wy, sx, sy; };
-static Anchor anchors[48];
-static int anchorN;
-static float mapK, mapOX, mapOY;
-static bool mapOk;
-
-static void AddAnchor(float wx, float wy, float sx, float sy)
+// На большой карте линию кладём квадратиками в координатах мира через функцию игры,
+// которой она рисует районы банд: сдвиг и масштаб карты игра учитывает сама.
+static void MapSegment(float x0, float y0, float x1, float y1)
 {
-    if (anchorN < 48) anchors[anchorN++] = { wx, wy, sx, sy };
-}
-
-static void FitMap()
-{
-    int best = 0; float bk = 0, bx = 0, by = 0;
-    float tol = lastRx * 0.25f;
-    for (int i = 0; i < anchorN; i++)          // пробуем пары значков, берём ту, с которой согласны остальные
-        for (int j = i + 1; j < anchorN; j++) {
-            const Anchor &p = anchors[i], &q = anchors[j];
-            float dx = q.wx - p.wx, dy = q.wy - p.wy, len = dx*dx + dy*dy;
-            if (len < 30.0f * 30.0f) continue;
-            float k = ((q.sx - p.sx) * dx - (q.sy - p.sy) * dy) / len;
-            if (k <= 0) continue;
-            float ox = p.sx - k * p.wx, oy = p.sy + k * p.wy;
-            int good = 0;
-            for (int n = 0; n < anchorN; n++) {
-                const Anchor& c = anchors[n];
-                if (__builtin_fabsf(ox + k * c.wx - c.sx) < tol && __builtin_fabsf(oy - k * c.wy - c.sy) < tol) good++;
-            }
-            if (good > best) { best = good; bk = k; bx = ox; by = oy; }
-        }
-    if (best >= 2) { mapK = bk; mapOX = bx; mapOY = by; mapOk = true; }
-    else if (mapOk && anchorN) {               // один значок: масштаб прежний, сдвиг новый
-        mapOX = anchors[0].sx - mapK * anchors[0].wx;
-        mapOY = anchors[0].sy + mapK * anchors[0].wy;
+    if (!Area_orig) return;
+    const float half = 11.0f, step = 7.0f;     // в метрах мира
+    float dx = x1 - x0, dy = y1 - y0;
+    int n = (int)(__builtin_sqrtf(dx*dx + dy*dy) / step) + 1;
+    if (n > 1500) n = 1500;
+    uint32_t color = 0xFF1E1EDCu;
+    for (int i = 0; i <= n; i++) {
+        float x = x0 + dx * i / n, y = y0 + dy * i / n;
+        float rect[4] = { x - half, y - half, x + half, y + half };
+        Area_orig(rect, &color, true);
     }
-}
-static Vec2 OnMap(float x, float y) { return { mapOX + mapK * x, mapOY - mapK * y }; }
-
-// значок на большой карте: берём только такие, что на карте в одном экземпляре
-static void SpriteAnchor(int id, float x, float y)
-{
-    if (inHud || !inBlips || !traces || !id) return;
-    int found = -1, count = 0;
-    for (int i = 0; i < 175; i++) {
-        const uint8_t* t = traces + i * 0x28;
-        if (t[0x24] == id && (t[0x25] & 2)) { found = i; count++; }
-    }
-    if (count != 1) return;
-    float wx, wy;
-    memcpy(&wx, traces + found * 0x28 + 8, 4); memcpy(&wy, traces + found * 0x28 + 12, 4);
-    AddAnchor(wx, wy, x, y);
-}
-
-// стрелка игрока на большой карте
-static void PlayerAnchor(float x, float y)
-{
-    if (inHud || !inBlips || !hasTarget) return;
-    AddAnchor(meX, meY, x, y);
 }
 
 // отрезок в мировых координатах; на радаре режется точно по рамке
 static void Segment(float x0, float y0, float x1, float y1)
 {
-    if (!inHud) {            // большая карта
-        if (!mapOk) return;
-        Vec2 p = OnMap(x0, y0), q = OnMap(x1, y1);
-        Line(p.x, p.y, q.x, q.y, lastRx * 0.035f, 0xFF1E1EDCu);
-        return;
-    }
+    if (!inHud) { MapSegment(x0, y0, x1, y1); return; }   // большая карта
     Vec2 wa = {x0, y0}, wb = {x1, y1}, a, b;
     ToRadar(&a, &wa); ToRadar(&b, &wb);
     {
@@ -785,12 +736,10 @@ static void (*Blips_orig)(float);
 static void Blips_hook(float a)
 {
     if (Poly && ToRadar) {
-        if (!inHud) UpdateGps();       // метку ставят в меню - строим сразу
+        if (!inHud) UpdateGps(false);  // метку ставят в меню - строим сразу
         DrawRoute();                   // линия под значками
     }
-    anchorN = 0;
     inBlips = true; Blips_orig(a); inBlips = false;
-    if (!inHud) FitMap();
 
 }
 
@@ -798,7 +747,7 @@ static void (*Hud_orig)();
 static void Hud_hook()
 {
     UpdateTilt();
-    if (Poly && ToRadar) UpdateGps();
+    if (Poly && ToRadar) UpdateGps(true);
 
     inHud = true; Hud_orig(); inHud = false;
     if (Poly && ToRadar) DrawDistance();
