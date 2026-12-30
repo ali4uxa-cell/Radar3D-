@@ -1,8 +1,8 @@
-// Radar3D 2.3: наклон миникарты. GTA SA 2.00, 32 бита
+// Radar3D 2.4: наклон миникарты. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <stdint.h>
 
-MYMOD(my.gtasa.radar3d, Radar3D, 2.3, Me)
+MYMOD(my.gtasa.radar3d, Radar3D, 2.4, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.40f   // наклон, когда стоим: 0 - нет
@@ -344,10 +344,10 @@ static const float* Pos(const uint8_t* e)
 // --- коробки зданий ---
 
 #define HOUSE_H 1.0f      // множитель высоты домов
-#define BIG_SIZE 0.6f     // то же для зданий шире 60 м
-#define HOUSE_SIZE 0.75f  // ширина домов: меньше - лучше видно дороги
+#define BIG_SIZE 0.45f    // то же для зданий шире 40 м: их прямоугольник часто лезет на дорогу
+#define HOUSE_SIZE 0.70f  // ширина домов: меньше - лучше видно дороги
 #define EDGE 1.2f         // толщина светлой кромки крыши в пикселях: 0 - без кромки
-#define HOUSE_ALPHA 0xC8  // непрозрачность домов: 0x00 - невидимы, 0xFF - сплошные
+#define HOUSE_ALPHA 0xFF  // непрозрачность домов: 0x00 - невидимы, 0xFF - сплошные
 #define MAX_HOUSES 96
 #define MAX_UP 0.30f      // самый высокий дом: доля половины высоты радара
 
@@ -356,7 +356,10 @@ static void (*Quad)(float, float, float, float, float, float, float, float, cons
 
 static void (*RenderState)(int, void*);   // RwRenderStateSet
 
-struct House { Vec2 base[4], roof[4]; float y; };
+// место дома на земле (в метрах): по нему ищем дома, залезающие друг на друга
+struct Ground { float x, y, ax, ay, bx, by, hw, hl; };
+
+struct House { Ground g; Vec2 base[4], roof[4]; float y; };
 
 // точки A B C D идут по кругу; игре нужен порядок A B D C
 static void Face(Vec2 a, Vec2 b, Vec2 c, Vec2 d, uint32_t col)
@@ -374,7 +377,7 @@ static bool MakeHouse(const Frame& f, uint8_t* e, float ppm, House& h)
     if (tall < 4 || w < 3 || l < 3 || w > 150 || l > 150) return false;  // столбы, мелочь, куски карты
     bool big = w > 60 || l > 60;
     if (big && tall < 12) return false;                                 // широкое и низкое - это земля
-    float size = big ? BIG_SIZE : HOUSE_SIZE;
+    float size = (w > 40 || l > 40) ? BIG_SIZE : HOUSE_SIZE;
 
     const uint8_t* m = *(const uint8_t* const*)(e + 0x14);
     float rx, ry, fx, fy;                       // оси объекта: вправо и вперёд
@@ -386,6 +389,9 @@ static bool MakeHouse(const Frame& f, uint8_t* e, float ppm, House& h)
         rx = __builtin_cosf(ang); ry = __builtin_sinf(ang); fx = -ry; fy = rx;
     }
     const float* p = Pos(e);
+    float mid_x = (box[0] + box[3]) / 2, mid_y = (box[1] + box[4]) / 2;
+    h.g = { p[0] + rx * mid_x + fx * mid_y, p[1] + ry * mid_x + fy * mid_y,
+            rx, ry, fx, fy, w / 2 * size, l / 2 * size };
     float up = tall * ppm * HOUSE_H;
     if (up > MAX_UP * f.ry) up = MAX_UP * f.ry;   // небоскрёбы укорачиваем
     float top = f.cy - f.ry * FLAT;
@@ -425,6 +431,41 @@ static bool MakeHouse(const Frame& f, uint8_t* e, float ppm, House& h)
 }
 
 static uint32_t Glass(uint32_t rgb) { return ((uint32_t)HOUSE_ALPHA << 24) | rgb; }
+
+// сколько из пяти точек дома b (середина и четверти) лежит внутри дома a
+static int Inside(const Ground& a, const Ground& b)
+{
+    static const float pts[5][2] = { {0,0}, {0.6f,0.6f}, {-0.6f,0.6f}, {0.6f,-0.6f}, {-0.6f,-0.6f} };
+    int count = 0;
+    for (auto& k : pts) {
+        float x = b.x + b.ax * b.hw * k[0] + b.bx * b.hl * k[1] - a.x;
+        float y = b.y + b.ay * b.hw * k[0] + b.by * b.hl * k[1] - a.y;
+        float u = x * a.ax + y * a.ay, v = x * a.bx + y * a.by;
+        if (u <= a.hw && u >= -a.hw && v <= a.hl && v >= -a.hl) count++;
+    }
+    return count;
+}
+
+// убираем дома, залезающие друг на друга. Остаётся меньший: он точнее и меньше лезет на дорогу.
+// Порядок зависит только от самих домов, поэтому при езде они не мигают.
+static int RemoveOverlaps(House* list, int n)
+{
+    for (int i = 1; i < n; i++) {
+        House h = list[i];
+        float area = h.g.hw * h.g.hl;
+        int k = i;
+        while (k > 0 && list[k-1].g.hw * list[k-1].g.hl > area) { list[k] = list[k-1]; k--; }
+        list[k] = h;
+    }
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        bool clash = false;
+        for (int k = 0; k < kept && !clash; k++)
+            clash = Inside(list[k].g, list[i].g) >= 2 || Inside(list[i].g, list[k].g) >= 2;
+        if (!clash) list[kept++] = list[i];
+    }
+    return kept;
+}
 
 static void DrawHouses()
 {
@@ -468,6 +509,8 @@ static void DrawHouses()
         }
         list[slot] = h; dist[slot] = d2;
     }
+
+    n = RemoveOverlaps(list, n);
 
     for (int i = 1; i < n; i++) {                     // сортировка: дальние на экране рисуем первыми
         House h = list[i];
