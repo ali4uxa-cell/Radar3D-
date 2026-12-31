@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 6.1, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 6.3, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -800,7 +800,7 @@ static void FindRoute()
             for (int i = 0; i < routeN; i++) { len += Dist(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
             len += Dist(x, y, tgtX, tgtY);
             // Крюк в 3 раза длиннее прямой - нелепо: тогда напрямик и на расстоянии до 400 м.
-            if (((straight < 150.0f && len > straight * 1.25f) || (straight < 400.0f && (len > straight * 3.0f || routeN <= 2))) && __builtin_fabsf(nodes[goal >= 0 ? goal : road].z - meZ) < 4.0f) {
+            if (((straight < 60.0f && len > straight * 1.25f) || (straight < 150.0f && len > straight * 3.0f)) && __builtin_fabsf(nodes[goal >= 0 ? goal : road].z - meZ) < 4.0f) {
                 if (Clear(meX, meY, meZ + 0.7f, tgtX, tgtY, meZ + 0.7f)) { direct = true; routeN = 0; }
             }
         }
@@ -844,6 +844,9 @@ static int Ahead()
     return i;
 }
 
+// высота земли в точке (функция игры)
+static float (*GroundZ)(float, float);
+
 static void UpdateGps(bool canArrive)
 {
     hasTarget = false;
@@ -853,7 +856,8 @@ static void UpdateGps(bool canArrive)
     if (canArrive && recording) {
         float* m0 = *(float**)(ped + 0x14);
         float* p0 = m0 ? m0 + 12 : (float*)(ped + 4);
-        if ((!currArea || *currArea == 0) && p0[2] < 950.0f) {
+        // в полёте и прыжке не пишем, иначе GPS считает это дорогой
+        if ((!currArea || *currArea == 0) && p0[2] < 950.0f && (!GroundZ || p0[2] - GroundZ(p0[0], p0[1]) < 3.0f)) {
             Record(p0[0], p0[1], p0[2], !wasRecording);
             wasRecording = true;
         } else wasRecording = false;
@@ -921,14 +925,20 @@ static void UpdateGps(bool canArrive)
     }
     if (wait > 0) { wait--; if (!changed) return; }
     // Метка недалеко: два раза в секунду смотрим, не открылся ли прямой путь (ворота, угол дома)
-    bool near = Dist(meX, meY, tgtX, tgtY) < 400.0f;
+    float far = Dist(meX, meY, tgtX, tgtY);
+    bool near = far < 150.0f;
     bool open = near && Clear(meX, meY, meZ + 0.7f, tgtX, tgtY, meZ + 0.7f);
     static int blocked;
+    static bool wasOpen;
     bool redo;
     if (direct) {                       // столб на миг не должен разворачивать линию: ждём 3 проверки
         blocked = open ? 0 : blocked + 1;
         redo = !near || blocked >= 3;
-    } else { blocked = 0; redo = routeN == 0 || best > 28.0f || open; }
+    } else {   // открывшийся путь пересчитываем один раз, а не каждые полсекунды
+        blocked = 0;
+        redo = routeN == 0 || best > 28.0f || (open && !wasOpen && far < 60.0f);
+    }
+    wasOpen = open;
     wait = 30;
     if (changed || redo) { oldX = tgtX; oldY = tgtY; blocked = 0; FindRoute(); }
 }
@@ -1102,22 +1112,22 @@ static void DrawDistance()
 {
     Frame f;
     inHud = true;
-    bool ok = hasTarget && GetFrame(f);
+    bool frame = GetFrame(f);
     inHud = false;
-    if (recording && GetFrame(f)) {   // идёт запись: вместо расстояния число точек
-        char r[24];
-        snprintf(r, sizeof(r), "REC %d", recN);
-        Text(r, WideX(f, f.cx), f.cy + f.ry * FLAT + f.ry * 0.12f, f.ry * 0.28f * 0.975f);
-        return;
+    if (!frame || (!hasTarget && !recording)) return;
+    char s[24] = "";
+    if (hasTarget) {
+        float d = 0, x = meX, y = meY;
+        for (int i = Ahead(); i < routeN; i++) { d += Dist(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
+        d += Dist(x, y, tgtX, tgtY);
+        if (gpsState != 1) strcpy(s, "E1");                       // дороги не прочитались
+        else if (d >= 1000) snprintf(s, sizeof(s), "%.2f km", d / 1000);
+        else snprintf(s, sizeof(s), "%d m", (int)d);
     }
-    if (!ok) return;
-    char s[16];
-    float d = 0, x = meX, y = meY;
-    for (int i = Ahead(); i < routeN; i++) { d += Dist(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
-    d += Dist(x, y, tgtX, tgtY);
-    if (gpsState != 1) strcpy(s, "E1");                       // дороги не прочитались
-    else if (d >= 1000) snprintf(s, sizeof(s), "%.2f km", d / 1000);
-    else snprintf(s, sizeof(s), "%d m", (int)d);
+    if (recording) {   // идёт запись: число точек рядом с расстоянием
+        int n = (int)strlen(s);
+        snprintf(s + n, sizeof(s) - n, "%sREC %d", n ? "  " : "", recN);
+    }
     Text(s, WideX(f, f.cx), f.cy + f.ry * FLAT + f.ry * 0.12f, f.ry * 0.28f * 0.975f);
 }
 
@@ -1169,6 +1179,8 @@ static void RecordChanged(int, int v, void*)
     if (on == recording) return;
     if (on) LoadRecorded();
     recording = on;
+    cfg->Bind("Record", 1)->SetInt(on ? 1 : 0);
+    cfg->Save();
     if (!on && gpsState == 1) {
         free(nodes); free(links); free(route);
         nodes = nullptr; links = nullptr; route = nullptr;
@@ -1183,7 +1195,10 @@ extern "C" void OnAllModsLoaded()
     if (active && utils) utils->AddClickableItem(5 /* Mods Settings */, "Radar Shape", SHAPE, 0, 2, shapeNames, ShapeChanged);
     if (active && utils && ToRadar) {
         snprintf(recPath, sizeof(recPath), "%s/radar3d_roads.txt", aml->GetConfigPath());
-        utils->AddClickableItem(5, "Record Road", 0, 0, 1, recNames, RecordChanged);
+        recording = cfg->Bind("Record", 1)->GetInt() != 0;   // по умолчанию On
+        if (recording) LoadRecorded();
+        cfg->Save();
+        utils->AddClickableItem(5, "Record Road", recording ? 1 : 0, 0, 1, recNames, RecordChanged);
     }
 }
 
@@ -1222,6 +1237,7 @@ ON_MOD_LOAD()
     ClearBlip = (void (*)(int))aml->GetSym(game, "_ZN6CRadar9ClearBlipEi");
     currArea = (int*)aml->GetSym(game, "_ZN5CGame8currAreaE");
     *(void**)&Sight = (void*)aml->GetSym(game, "_ZN6CWorld21GetIsLineOfSightClearERK7CVectorS2_bbbbbbb");
+    *(void**)&GroundZ = (void*)aml->GetSym(game, "_ZN6CWorld19FindGroundZForCoordEff");
     fontChoice = cfg->Bind("TextFont", 2)->GetInt();
     cfg->Save();
 #define SYM(var, name) *(void**)&var = (void*)aml->GetSym(game, name)
