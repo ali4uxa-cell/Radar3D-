@@ -1,4 +1,4 @@
-// Radar3D 6.0: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 6.1: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 6.0, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 6.1, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -423,26 +423,37 @@ static int  (*FClose)(void*);
 static void (*ClearBlip)(int);
 static bool ReadAll(void* f, void* to, uint32_t n) { return FRead(f, to, (int)n) == 0; }
 
-// у коротких обрывков обнуляем связи: к ним маршрут не строится
+// Куски дорог, не соединённые с основной сетью (дворы, перрон аэропорта), выключаем:
+// маршрут, начатый на таком куске, никуда не выезжал и обрывался у стрелки.
+static int Root(int* up, int i)
+{
+    while (up[i] != i) { up[i] = up[up[i]]; i = up[i]; }
+    return i;
+}
 static void DropIslands()
 {
-    int* queue = (int*)malloc(nodeN * sizeof(int));
-    char* seen = (char*)calloc(nodeN, 1);
-    for (int s = 0; queue && seen && s < nodeN; s++) {
-        if (seen[s]) continue;
-        int n = 1; queue[0] = s; seen[s] = 1;
-        for (int h = 0; h < n; h++) {
-            const Node& u = nodes[queue[h]];
-            for (int k = 0; k < u.count; k++) {
-                int v = links[u.first + k];
-                if (!seen[v]) { seen[v] = 1; queue[n++] = v; }
+    int* up = (int*)malloc(nodeN * sizeof(int));
+    int* size = (int*)calloc(nodeN, sizeof(int));
+    if (up && size) {
+        for (int i = 0; i < nodeN; i++) up[i] = i;
+        for (int i = 0; i < nodeN; i++)
+            for (int k = 0; k < nodes[i].count; k++) {
+                int x = Root(up, i), y = Root(up, links[nodes[i].first + k]);
+                if (x != y) up[x] = y;
             }
+        int biggest = 0;
+        for (int i = 0; i < nodeN; i++) {
+            int r = Root(up, i);
+            size[r]++;
+            if (!nodes[r].water && size[r] > biggest) biggest = size[r];
         }
-        if (n < (nodes[s].water ? 10 : 50))
-            for (int i = 0; i < n; i++) nodes[queue[i]].count = 0;
+        int need = biggest < 1000 ? biggest : 1000;   // на суше - только большая сеть
+        for (int i = 0; i < nodeN; i++)
+            if (size[Root(up, i)] < (nodes[i].water ? 10 : need)) nodes[i].count = 0;
     }
-    free(queue); free(seen);
+    free(up); free(size);
 }
+
 
 // ===== свои дороги: проезды, которых нет в игре =====
 // Файл configs/radar3d_roads.txt: строка "x y z начало" на каждую точку.
@@ -1041,7 +1052,9 @@ static void DrawRoute()
         Corner(x, y, n.x, n.y, cx, cy);
     }
     // последний кусок до метки: только короткий и без стены, иначе линия кончается на дороге
-    if (direct || (Dist(x, y, tgtX, tgtY) < 40.0f && Clear(x, y, meZ + 0.7f, tgtX, tgtY, meZ + 0.7f)))
+    float tail = Dist(x, y, tgtX, tgtY);
+    if (direct || ((tail < 40.0f || (tail < 250.0f && Dist(meX, meY, tgtX, tgtY) < 400.0f)) &&
+                   Clear(x, y, meZ + 0.7f, tgtX, tgtY, meZ + 0.7f)))
         Segment(x, y, tgtX, tgtY);
 }
 
