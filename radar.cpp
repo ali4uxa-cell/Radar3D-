@@ -1,4 +1,4 @@
-// Radar3D 5.5: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 5.6: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,13 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 5.5, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 5.6, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
 #define SPEED_TILT 0.05f  // добавка к наклону на большой скорости
 #define SHADE 0.08f       // дымка вдали: 0 - выключить
-#define FLAT 0.90f        // высота радара: 1 - круг, меньше - сплюснутый
+#define RECT_FLAT 0.90f   // высота прямоугольного радара: меньше - сплюснутее
 #define ICON_DEPTH 0.22f  // насколько дальние значки меньше, а ближние больше
 #define SHADOW 0.07f      // сдвиг тени под радаром: 0 - без тени
 
@@ -61,6 +61,15 @@ static void (*Poly)(float, float, float, float, float, float, float, float, cons
 static float BORDER = 0.035f;  // Border в ini: толщина рамки (доля половины высоты)
 static float WIDE = 1.4f;   // Width в ini: 1 - квадрат, больше - прямоугольник
 // растягиваем вправо: левый край радара остаётся на месте
+static float FLAT = RECT_FLAT;            // высота: круг и квадрат - 1
+static int SHAPE = 2;                     // 0 - круг, 1 - квадрат, 2 - прямоугольник
+static float rectWidth = 1.4f;            // Width из ini, нужен только прямоугольнику
+static void SetShape(int v)
+{
+    SHAPE = v < 0 ? 0 : v > 2 ? 2 : v;
+    WIDE = SHAPE == 2 ? rectWidth : 1.0f;
+    FLAT = SHAPE == 2 ? RECT_FLAT : 1.0f;
+}
 static float WideX(const Frame& f, float x) { return f.cx + (WIDE - 1.0f) * f.rx + (x - f.cx) * WIDE; }
 
 // игрок остаётся в центре, даль (верх) сужается, ближнее (низ) растягивается
@@ -168,6 +177,30 @@ static int Slice(const Pt* in, int n, Pt* out, bool byY, float sign, float limit
     return m;
 }
 
+#define ROUND_SIDES 40   // круг - это многоугольник с таким числом сторон
+static int RoundClip(const Frame& f, Pt* p, int n)
+{
+    const float step = 6.2831853f / ROUND_SIDES, edge = __builtin_cosf(step * 0.5f);
+    Pt tmp[64];
+    for (int s = 0; s < ROUND_SIDES && n >= 3; s++) {
+        float a = step * (s + 0.5f), nx = __builtin_cosf(a) / f.rx, ny = __builtin_sinf(a) / f.ry;
+        int m = 0;
+        for (int i = 0; i < n && m < 62; i++) {
+            Pt q = p[i], r = p[(i + 1) % n];
+            float dq = edge - (nx * (q.x - f.cx) + ny * (q.y - f.cy));
+            float dr = edge - (nx * (r.x - f.cx) + ny * (r.y - f.cy));
+            if (dq >= 0) tmp[m++] = q;
+            if ((dq >= 0) != (dr >= 0)) {
+                float k = dq / (dq - dr);
+                tmp[m++] = { q.x + (r.x - q.x) * k, q.y + (r.y - q.y) * k, q.u + (r.u - q.u) * k, q.v + (r.v - q.v) * k };
+            }
+        }
+        n = m;
+        for (int i = 0; i < n; i++) p[i] = tmp[i];
+    }
+    return n;
+}
+
 static void Draw_hook(int type, void* verts, int n, uint16_t* idx, int ni)
 {
     Frame f;
@@ -193,11 +226,14 @@ static void Draw_hook(int type, void* verts, int n, uint16_t* idx, int ni)
             uint8_t* rgb = (uint8_t*)&color;                 // прозрачность (4-й байт) не трогаем
             for (int k = 0; k < 3; k++) rgb[k] = (uint8_t)(rgb[k] * (1.0f - (1.0f - light) * (k == 0 ? 1.0f : k == 1 ? 0.75f : 0.35f)));
 
-            float pos[24], uv[24];
+            Pt t2[64];
+            for (int k = 0; k < m; k++) { t2[k] = b[k]; Tilt(f, t2[k].x, t2[k].y); }
+            if (SHAPE == 0) m = RoundClip(f, t2, m);
+            if (m < 3) continue;
+            float pos[128], uv[128];
             for (int k = 0; k < m; k++) {
-                pos[k*2] = b[k].x; pos[k*2+1] = b[k].y;
-                Tilt(f, pos[k*2], pos[k*2+1]);
-                uv[k*2] = b[k].u; uv[k*2+1] = b[k].v;
+                pos[k*2] = t2[k].x; pos[k*2+1] = t2[k].y;
+                uv[k*2] = t2[k].u; uv[k*2+1] = t2[k].v;
             }
             // в буфере игры (maVertices) всего 8 вершин: большой кусок рисуем за два раза
             for (int first = 1; first < m - 1; first += 6) {
@@ -225,7 +261,8 @@ static float TiltIcon(float& x, float& y)
     if (!GetFrame(f)) return 1.0f;
     // игра держит далёкие значки на круге, а радар квадратный: переносим их на край рамки
     float u = (x - f.cx) / f.rx, v = (y - f.cy) / f.ry;
-    if (u*u + v*v >= 0.97f * 0.97f) {
+    bool edge = u*u + v*v >= 0.97f * 0.97f;   // игра прижала значок к краю: он далеко
+    if (edge && SHAPE != 0) {
         float au = u < 0 ? -u : u, av = v < 0 ? -v : v, m = au > av ? au : av;
         x = f.cx + u / m * f.rx; y = f.cy + v / m * f.ry;
     }
@@ -236,7 +273,8 @@ static float TiltIcon(float& x, float& y)
     if (ku < 0) ku = -ku;
     if (kv < 0) kv = -kv;
     float k = ku > kv ? ku : kv;
-    if (k > 1) { x = mid + (x - mid) / k; y = f.cy + (y - f.cy) / k; }
+    if (SHAPE == 0) k = __builtin_sqrtf(ku*ku + kv*kv);
+    if (k > 1 || (SHAPE == 0 && edge && k > 0.1f)) { x = mid + (x - mid) / k; y = f.cy + (y - f.cy) / k; }
     return Depth(f, y);
 }
 
@@ -328,6 +366,17 @@ static void Rect_hook(void* s, const Rect* in, const uint32_t* col)
                 float oy = Abs(r.y1 - f.cy) > Abs(r.y2 - f.cy) ? r.y1 : r.y2;
                 float ix = ox < mid ? ox + t : ox - t, iy = oy < f.cy ? oy + t : oy - t;
                 uint32_t black = *col & 0xFF000000u;
+                if (SHAPE == 0) {                // четверть кольца
+                    float sx = ox < mid ? -1.0f : 1.0f, sy = oy < f.cy ? -1.0f : 1.0f;
+                    float ax = f.rx, ay = f.ry, bx = f.rx - t, by = f.ry - t, c0 = 1, s0 = 0;
+                    for (int i = 1; i <= ROUND_SIDES / 4; i++) {
+                        float a = 6.2831853f * i / ROUND_SIDES, c1 = __builtin_cosf(a), s1 = __builtin_sinf(a);
+                        Poly(mid + sx*ax*c0, f.cy + sy*ay*s0, mid + sx*ax*c1, f.cy + sy*ay*s1,
+                             mid + sx*bx*c0, f.cy + sy*by*s0, mid + sx*bx*c1, f.cy + sy*by*s1, &black);
+                        c0 = c1; s0 = s1;
+                    }
+                    return;
+                }
                 Poly(ox, oy, mid, oy, ox, iy, mid, iy, &black);      // верх или низ
                 Poly(ox, oy, ix, oy, ox, f.cy, ix, f.cy, &black);    // бок
                 return;
@@ -811,6 +860,22 @@ static void Segment(float x0, float y0, float x1, float y1)
     Frame f;
     if (!GetFrame(f)) return;
     lastRx = f.rx; Tilt(f, p.x, p.y); Tilt(f, q.x, q.y);
+    if (SHAPE == 0) {                         // режем отрезок по кругу
+        float px = (p.x - f.cx) / f.rx, py = (p.y - f.cy) / f.ry;
+        float dx = (q.x - p.x) / f.rx, dy = (q.y - p.y) / f.ry;
+        const float R = 0.95f;
+        float A = dx*dx + dy*dy, B = px*dx + py*dy, C = px*px + py*py - R*R, D = B*B - A*C;
+        if (A < 1e-9f || D <= 0) { if (C > 0) return; }
+        else {
+            float root = __builtin_sqrtf(D), t0 = (-B - root) / A, t1 = (-B + root) / A;
+            if (t0 < 0) t0 = 0;
+            if (t1 > 1) t1 = 1;
+            if (t0 >= t1) return;
+            Vec2 s0 = p, e = q;
+            p = { s0.x + (e.x - s0.x) * t0, s0.y + (e.y - s0.y) * t0 };
+            q = { s0.x + (e.x - s0.x) * t1, s0.y + (e.y - s0.y) * t1 };
+        }
+    }
     float w = lastRx * 0.045f;
     Line(p.x, p.y, q.x, q.y, w, 0xFF1E1EDCu);
     Dot(q.x, q.y, w, 0xFF1E1EDCu);
@@ -934,6 +999,30 @@ static void Hud_hook()
     if (radarShown && Poly && ToRadar) DrawDistance();
 }
 
+// ===== переключатель в меню "Mods Settings" (мод SAUtils) =====
+// Только начало интерфейса из isautils.h: порядок функций менять нельзя.
+class ISAUtils
+{
+public:
+    virtual uintptr_t IsFLALoaded() = 0;
+    virtual int AddSettingsItem(unsigned char type, const char* name, int init, int min, int max, void (*fn)(int, int, void*), bool slider, void* names) = 0;
+    virtual int ValueOfSettingsItem(int id) = 0;
+    virtual int AddClickableItem(unsigned char type, const char* name, int init, int min, int max, const char** names, void (*fn)(int, int, void*)) = 0;
+};
+static bool active = false;
+static const char* shapeNames[] = { "Circle", "Square", "Rectangle" };
+static void ShapeChanged(int, int v, void*)
+{
+    SetShape(v);
+    cfg->Bind("Shape", 2)->SetInt(SHAPE);
+    cfg->Save();
+}
+extern "C" void OnAllModsLoaded()
+{
+    ISAUtils* utils = (ISAUtils*)GetInterface("SAUtils");
+    if (active && utils) utils->AddClickableItem(5 /* Mods Settings */, "Radar Shape", SHAPE, 0, 2, shapeNames, ShapeChanged);
+}
+
 #define HOOK(name, fn, orig) do { void* p = (void*)aml->GetSym(game, name); \
     if (p) aml->Hook(p, (void*)fn, (void**)&orig); } while (0)
 
@@ -947,15 +1036,17 @@ ON_MOD_LOAD()
     if (!game) return;
     ToScreen = (void (*)(Vec2*, const Vec2*))aml->GetSym(game, "_ZN6CRadar32TransformRadarPointToScreenSpaceER9CVector2DRKS0_");
     if (!ToScreen) return;
+    active = true;
     Ped = (void* (*)(int))aml->GetSym(game, "_Z13FindPlayerPedi");
     Speed = (float* (*)(int))aml->GetSym(game, "_Z15FindPlayerSpeedi");
     BORDER = cfg->Bind("Border", 0.035f)->GetFloat();
     Poly = (void (*)(float, float, float, float, float, float, float, float, const uint32_t*))aml->GetSym(game, "_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA");
     if (BORDER < 0.0f) BORDER = 0.0f;
     if (BORDER > 0.1f) BORDER = 0.1f;
-    WIDE = cfg->Bind("Width", 1.4f)->GetFloat();
-    if (WIDE < 1.0f) WIDE = 1.0f;
-    if (WIDE > 2.0f) WIDE = 2.0f;
+    rectWidth = cfg->Bind("Width", 1.4f)->GetFloat();
+    if (rectWidth < 1.0f) rectWidth = 1.0f;
+    if (rectWidth > 2.0f) rectWidth = 2.0f;
+    SetShape(cfg->Bind("Shape", 2)->GetInt());
     if (cfg->Bind("GPS", true)->GetBool()) {
         traces = (uint8_t*)aml->GetSym(game, "_ZN6CRadar13ms_RadarTraceE");
         ToRadar = (void (*)(Vec2*, const Vec2*))aml->GetSym(game, "_ZN6CRadar35TransformRealWorldPointToRadarSpaceER9CVector2DRKS0_");
