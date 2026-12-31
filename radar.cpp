@@ -1,4 +1,4 @@
-// Radar3D 5.6: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 5.8: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 5.6, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 5.8, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -444,6 +444,97 @@ static void DropIslands()
     free(queue); free(seen);
 }
 
+// ===== свои дороги: проезды, которых нет в игре =====
+// Файл configs/radar3d_roads.txt: строка "x y z начало" на каждую точку.
+struct Rec { float x, y, z; int start; };
+#define REC_MAX 3000
+static Rec rec[REC_MAX];
+static int recN = 0;
+static bool recording = false;
+static char recPath[512];
+
+static void LoadRecorded()
+{
+    recN = 0;
+    FILE* f = recPath[0] ? fopen(recPath, "r") : nullptr;
+    if (!f) return;
+    Rec r;
+    while (recN < REC_MAX && fscanf(f, "%f %f %f %d", &r.x, &r.y, &r.z, &r.start) == 4) rec[recN++] = r;
+    fclose(f);
+}
+
+// новая точка каждые 8 метров; после прыжка (телепорт, перерыв) начинаем новый кусок
+static void Record(float x, float y, float z, bool fresh)
+{
+    if (recN >= REC_MAX) return;
+    float d = 0;
+    if (recN > 0) d = __builtin_sqrtf((x - rec[recN-1].x) * (x - rec[recN-1].x) + (y - rec[recN-1].y) * (y - rec[recN-1].y));
+    if (!fresh && recN > 0 && d < 8.0f) return;
+    Rec r = { x, y, z, (fresh || recN == 0 || d > 40.0f) ? 1 : 0 };
+    rec[recN++] = r;
+    FILE* f = recPath[0] ? fopen(recPath, "a") : nullptr;
+    if (f) { fprintf(f, "%.1f %.1f %.1f %d\n", r.x, r.y, r.z, r.start); fclose(f); }
+}
+
+// добавляем записанные точки в граф дорог игры
+static void AddRecorded()
+{
+    LoadRecorded();
+    if (recN < 2) return;
+    int total = nodeN + recN;
+    int maxEdges = recN * 8;
+    int* ea = (int*)malloc(maxEdges * sizeof(int));
+    int* eb = (int*)malloc(maxEdges * sizeof(int));
+    Node* nn = (Node*)calloc(total, sizeof(Node));
+    int* nl = (int*)malloc((linkN + maxEdges * 2 + 1) * sizeof(int));
+    int* nr = (int*)malloc(total * sizeof(int));
+    int* fill = (int*)calloc(total, sizeof(int));
+    if (ea && eb && nn && nl && nr && fill) {
+        int e = 0;
+        auto edge = [&](int a, int b) { if (e < maxEdges) { ea[e] = a; eb[e] = b; e++; } };
+        for (int i = 0; i < recN; i++) {
+            const Rec& r = rec[i];
+            bool end = r.start || i + 1 >= recN || rec[i + 1].start;
+            if (!r.start && i > 0) edge(nodeN + i, nodeN + i - 1);
+            // соединяем с ближайшей дорогой игры: концы куска ищут дальше
+            float reach = end ? 20.0f : 6.0f, bd = reach * reach;
+            int best = -1;
+            for (int k = 0; k < nodeN; k++) {
+                const Node& n = nodes[k];
+                if (n.water || !n.count || __builtin_fabsf(n.z - r.z) > 4.0f) continue;
+                float dx = n.x - r.x, dy = n.y - r.y, d = dx*dx + dy*dy;
+                if (d < bd) { bd = d; best = k; }
+            }
+            if (best >= 0) edge(nodeN + i, best);
+            // и с другими записанными кусками там, где они пересекаются
+            for (int k = 0; k < i - 2; k++) {
+                float dx = rec[k].x - r.x, dy = rec[k].y - r.y;
+                if (dx*dx + dy*dy < 81.0f && __builtin_fabsf(rec[k].z - r.z) < 3.0f) { edge(nodeN + i, nodeN + k); break; }
+            }
+        }
+        for (int i = 0; i < nodeN; i++) { nn[i] = nodes[i]; }
+        for (int i = 0; i < recN; i++) { nn[nodeN + i].x = rec[i].x; nn[nodeN + i].y = rec[i].y; nn[nodeN + i].z = rec[i].z; }
+        for (int k = 0; k < e; k++) { nn[ea[k]].count++; nn[eb[k]].count++; }
+        int used = 0;
+        for (int i = 0; i < total; i++) {
+            nn[i].first = used;
+            if (i < nodeN) {
+                for (int k = 0; k < nodes[i].count; k++) nl[used + k] = links[nodes[i].first + k];
+                fill[i] = nodes[i].count;
+            }
+            used += nn[i].count;
+        }
+        for (int k = 0; k < e; k++) {
+            int a = ea[k], b = eb[k];
+            nl[nn[a].first + fill[a]++] = b;
+            nl[nn[b].first + fill[b]++] = a;
+        }
+        free(nodes); free(links); free(route);
+        nodes = nn; links = nl; route = nr; nodeN = total; linkN = used;
+    } else { free(nn); free(nl); free(nr); }
+    free(ea); free(eb); free(fill);
+}
+
 static bool LoadNodes()
 {
     if (!FOpen || !FRead || !FSeek || !FClose) return false;
@@ -505,7 +596,7 @@ static bool LoadNodes()
         }
     }
     for (int a = 0; a < 64; a++) free(data[a]);
-    if (ok) DropIslands();
+    if (ok) { AddRecorded(); DropIslands(); }
     return ok;
 }
 
@@ -656,9 +747,13 @@ static void FindRoute()
                 float dx = nodes[v].x - meX, dy = nodes[v].y - meY, dl = __builtin_sqrtf(dx*dx + dy*dy);
                 if (sp > 0.08f && dl > 1.0f) cost[v] += 60.0f * (1.0f - (dx * vel[0] + dy * vel[1]) / (dl * sp));
             }
-            push(cost[v] + Dist(nodes[v].x, nodes[v].y, nodes[goal].x, nodes[goal].y), v);
+            push(cost[v] + Dist(nodes[v].x, nodes[v].y, tgtX, tgtY), v);
         }
-        int closest = -1; float closestD = 1e18f;   // запасная цель, если до метки дороги не соединены
+        // Годится любая точка дороги почти так же близко к метке, как самая близкая:
+        // берём ту, до которой короче ехать, и не делаем крюк ради пары метров.
+        float nearest = Dist(nodes[goal].x, nodes[goal].y, tgtX, tgtY);
+        float limit = nearest * 1.25f > nearest + 15.0f ? nearest * 1.25f : nearest + 15.0f;
+        int end = -1, closest = -1; float closestD = 1e18f;
         while (size > 0) {
             Item top = heap[0], last = heap[--size];
             int i = 0;
@@ -672,17 +767,17 @@ static void FindRoute()
             int u = top.node;
             float left = Dist(nodes[u].x, nodes[u].y, tgtX, tgtY);
             if (left < closestD) { closestD = left; closest = u; }
-            if (u == goal) break;
-            if (top.key > cost[u] + Dist(nodes[u].x, nodes[u].y, nodes[goal].x, nodes[goal].y) + 0.5f) continue;
+            if (left <= limit) { end = u; break; }
+            if (top.key > cost[u] + left + 0.5f) continue;
             for (int k = 0; k < nodes[u].count; k++) {
                 int v = links[nodes[u].first + k];
                 float c = cost[u] + Dist(nodes[u].x, nodes[u].y, nodes[v].x, nodes[v].y);
                 if (c >= cost[v] || size >= linkN + 31) continue;
                 cost[v] = c; prev[v] = u;
-                push(c + Dist(nodes[v].x, nodes[v].y, nodes[goal].x, nodes[goal].y), v);
+                push(c + Dist(nodes[v].x, nodes[v].y, tgtX, tgtY), v);
             }
         }
-        if (cost[goal] >= 1e18f) goal = closest;   // ведём как можно ближе к метке
+        goal = end >= 0 ? end : closest;   // дороги не соединены - как можно ближе
         if (goal >= 0) {
             for (int u = goal; u >= 0 && routeN < nodeN; u = prev[u]) route[routeN++] = u;
             for (int i = 0; i < routeN / 2; i++) { int t = route[i]; route[i] = route[routeN-1-i]; route[routeN-1-i] = t; }
@@ -717,11 +812,22 @@ static float ToPart(int i, float& t)
 static int Ahead()
 {
     if (direct || onLast || routeFrom >= routeN) return routeN;   // дорога уже позади
-    // пропускаем все точки, что остались позади, иначе за стрелкой торчит хвостик
+    // пропускаем всё, что уже проехали или оставили за спиной
+    float* v = (Speed && Ped && Ped(-1)) ? Speed(-1) : nullptr;
+    bool moving = v && v[0]*v[0] + v[1]*v[1] > 0.08f * 0.08f;
     int i = routeFrom;
-    for (int k = 0; k < 4 && i + 1 < routeN; k++, i++) {
-        float t, d = ToPart(i, t);
-        if (t <= 0 || d > 20.0f || __builtin_fabsf(nodes[route[i]].z - meZ) > 8.0f) break;
+    for (int k = 0; k < 6 && i < routeN; k++, i++) {
+        const Node& n = nodes[route[i]];
+        if (__builtin_fabsf(n.z - meZ) > 8.0f) break;
+        float d = Dist(meX, meY, n.x, n.y);
+        float nx = i + 1 < routeN ? nodes[route[i + 1]].x : tgtX;
+        float ny = i + 1 < routeN ? nodes[route[i + 1]].y : tgtY;
+        float t = 0, side = 1e9f;
+        if (i + 1 < routeN) side = ToPart(i, t);
+        bool passed = d < 7.0f || (t > 0 && side < 30.0f) ||
+                      (moving && d < 35.0f && (n.x - meX) * v[0] + (n.y - meY) * v[1] < 0 &&
+                                               (nx - meX) * v[0] + (ny - meY) * v[1] > 0);
+        if (!passed) break;
     }
     return i;
 }
@@ -731,6 +837,15 @@ static void UpdateGps(bool canArrive)
     hasTarget = false;
     uint8_t* ped = (Ped && traces) ? (uint8_t*)Ped(-1) : nullptr;
     if (!ped) return;
+    static bool wasRecording = false;
+    if (canArrive && recording) {
+        float* m0 = *(float**)(ped + 0x14);
+        float* p0 = m0 ? m0 + 12 : (float*)(ped + 4);
+        if ((!currArea || *currArea == 0) && p0[2] < 950.0f) {
+            Record(p0[0], p0[1], p0[2], !wasRecording);
+            wasRecording = true;
+        } else wasRecording = false;
+    } else if (canArrive) wasRecording = false;
     // метка игрока на карте: значок 41, слот занят.
     // Метка должна быть одна: когда появляется новая, все старые удаляем.
     static int known[175];
@@ -966,6 +1081,12 @@ static void DrawDistance()
     inHud = true;
     bool ok = hasTarget && GetFrame(f);
     inHud = false;
+    if (recording && GetFrame(f)) {   // идёт запись: вместо расстояния число точек
+        char r[24];
+        snprintf(r, sizeof(r), "REC %d", recN);
+        Text(r, WideX(f, f.cx), f.cy + f.ry * FLAT + f.ry * 0.12f, f.ry * 0.28f * 0.975f);
+        return;
+    }
     if (!ok) return;
     char s[16];
     float d = 0, x = meX, y = meY;
@@ -1017,10 +1138,30 @@ static void ShapeChanged(int, int v, void*)
     cfg->Bind("Shape", 2)->SetInt(SHAPE);
     cfg->Save();
 }
+static const char* recNames[] = { "Off", "On" };
+// выключили запись - перечитываем дороги вместе с новыми
+static void RecordChanged(int, int v, void*)
+{
+    bool on = v != 0;
+    if (on == recording) return;
+    if (on) LoadRecorded();
+    recording = on;
+    if (!on && gpsState == 1) {
+        free(nodes); free(links); free(route);
+        nodes = nullptr; links = nullptr; route = nullptr;
+        nodeN = linkN = routeN = routeFrom = 0;
+        direct = onLast = false;
+        gpsState = 0;
+    }
+}
 extern "C" void OnAllModsLoaded()
 {
     ISAUtils* utils = (ISAUtils*)GetInterface("SAUtils");
     if (active && utils) utils->AddClickableItem(5 /* Mods Settings */, "Radar Shape", SHAPE, 0, 2, shapeNames, ShapeChanged);
+    if (active && utils && ToRadar) {
+        snprintf(recPath, sizeof(recPath), "%s/radar3d_roads.txt", aml->GetConfigPath());
+        utils->AddClickableItem(5, "Record Road", 0, 0, 1, recNames, RecordChanged);
+    }
 }
 
 #define HOOK(name, fn, orig) do { void* p = (void*)aml->GetSym(game, name); \
