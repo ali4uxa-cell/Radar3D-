@@ -1,4 +1,4 @@
-// Radar3D 5.8: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 6.0: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 5.8, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 6.0, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -788,7 +788,8 @@ static void FindRoute()
             float straight = Dist(meX, meY, tgtX, tgtY), len = 0, x = meX, y = meY;
             for (int i = 0; i < routeN; i++) { len += Dist(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
             len += Dist(x, y, tgtX, tgtY);
-            if (straight < 150.0f && len > straight * 1.25f && __builtin_fabsf(nodes[goal >= 0 ? goal : road].z - meZ) < 4.0f) {
+            // Крюк в 3 раза длиннее прямой - нелепо: тогда напрямик и на расстоянии до 400 м.
+            if (((straight < 150.0f && len > straight * 1.25f) || (straight < 400.0f && (len > straight * 3.0f || routeN <= 2))) && __builtin_fabsf(nodes[goal >= 0 ? goal : road].z - meZ) < 4.0f) {
                 if (Clear(meX, meY, meZ + 0.7f, tgtX, tgtY, meZ + 0.7f)) { direct = true; routeN = 0; }
             }
         }
@@ -907,9 +908,18 @@ static void UpdateGps(bool canArrive)
             if (d < best) { best = d; if (d < 12) { routeFrom = routeN - 1; onLast = true; } }
         }
     }
-    if (wait > 0) wait--;
-    if (changed || (wait == 0 && (direct ? Dist(meX, meY, tgtX, tgtY) > 170.0f || !Clear(meX, meY, meZ + 0.7f, tgtX, tgtY, meZ + 0.7f)
-                                            : routeN == 0 || best > 28.0f))) { oldX = tgtX; oldY = tgtY; wait = 30; FindRoute(); }
+    if (wait > 0) { wait--; if (!changed) return; }
+    // Метка недалеко: два раза в секунду смотрим, не открылся ли прямой путь (ворота, угол дома)
+    bool near = Dist(meX, meY, tgtX, tgtY) < 400.0f;
+    bool open = near && Clear(meX, meY, meZ + 0.7f, tgtX, tgtY, meZ + 0.7f);
+    static int blocked;
+    bool redo;
+    if (direct) {                       // столб на миг не должен разворачивать линию: ждём 3 проверки
+        blocked = open ? 0 : blocked + 1;
+        redo = !near || blocked >= 3;
+    } else { blocked = 0; redo = routeN == 0 || best > 28.0f || open; }
+    wait = 30;
+    if (changed || redo) { oldX = tgtX; oldY = tgtY; blocked = 0; FindRoute(); }
 }
 
 static void Line(float ax, float ay, float bx, float by, float w, uint32_t color)
