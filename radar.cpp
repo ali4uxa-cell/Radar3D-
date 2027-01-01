@@ -1123,13 +1123,15 @@ static void Text(const char* s, float cx, float y, float height)
     if (FontRender) FontRender();
 }
 
+static bool showDist = true;   // расстояние под радаром (пункт меню Show Distance)
+
 static void DrawDistance()
 {
     Frame f;
     inHud = true;
     bool frame = GetFrame(f);
     inHud = false;
-    if (!frame || !hasTarget) return;
+    if (!showDist || !frame || !hasTarget) return;
     char s[48] = "";
     if (hasTarget) {
         float d = 0, x = meX, y = meY;
@@ -1200,6 +1202,12 @@ static void RecordChanged(int, int v, void*)
         gpsState = 0;
     }
 }
+static void DistChanged(int, int v, void*)
+{
+    showDist = v != 0;
+    cfg->Bind("ShowDist", 1)->SetInt(showDist ? 1 : 0);
+    cfg->Save();
+}
 extern "C" void OnAllModsLoaded()
 {
     ISAUtils* utils = (ISAUtils*)GetInterface("SAUtils");
@@ -1210,6 +1218,9 @@ extern "C" void OnAllModsLoaded()
         if (recording) LoadRecorded();
         cfg->Save();
         utils->AddClickableItem(5, "Record Road", recording ? 1 : 0, 0, 1, recNames, RecordChanged);
+        showDist = cfg->Bind("ShowDist", 1)->GetInt() != 0;
+        cfg->Save();
+        utils->AddClickableItem(5, "Show Distance", showDist ? 1 : 0, 0, 1, recNames, DistChanged);
     }
 }
 
