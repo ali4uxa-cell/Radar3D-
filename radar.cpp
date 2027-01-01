@@ -1,4 +1,4 @@
-// Radar3D 6.1: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 6.4: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 6.3, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 6.4, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -31,7 +31,7 @@ static uint32_t Side(uint32_t c, int i)
 static uint32_t Shade(uint32_t c)  { return ((c >> 25) << 24); }                            // полупрозрачная тень
 
 static float TILT = BASE_TILT;   // текущий наклон
-#define CELLS 8      // на сколько клеток по стороне дробить радар: больше - ровнее дороги
+#define CELLS 6      // на сколько клеток по стороне дробить радар: больше - ровнее дороги
 
 struct Vec2 { float x, y; };
 
@@ -895,6 +895,8 @@ static void UpdateGps(bool canArrive)
 
     static float oldX, oldY; static int wait;
     bool changed = oldX != tgtX || oldY != tgtY;
+    // в меню игра на паузе: без новой метки маршрут не трогаем, чтобы линия не прыгала
+    if (!canArrive && !changed && (routeN > 0 || direct)) return;
     // где мы на маршруте: ближайший отрезок (на трассе точки стоят далеко друг от друга)
     float best = 1e9f; int at = routeFrom;
     for (int i = routeFrom; i < routeN && i < routeFrom + 12; i++) {
@@ -1063,9 +1065,22 @@ static void DrawRoute()
     }
     // последний кусок до метки: только короткий и без стены, иначе линия кончается на дороге
     float tail = Dist(x, y, tgtX, tgtY);
-    if (direct || ((tail < 40.0f || (tail < 250.0f && Dist(meX, meY, tgtX, tgtY) < 400.0f)) &&
+    // с крыши луч на высоте игрока всегда "чистый", поэтому сверяем высоту с дорогой
+    bool level = routeN > 0 && __builtin_fabsf(nodes[route[routeN - 1]].z - meZ) < 4.0f;
+    if (direct || ((tail < 40.0f || (level && tail < 250.0f && Dist(meX, meY, tgtX, tgtY) < 400.0f)) &&
                    Clear(x, y, meZ + 0.7f, tgtX, tgtY, meZ + 0.7f)))
         Segment(x, y, tgtX, tgtY);
+    else if (tail > 1.0f) {
+        // дороги до метки нет или мешает стена: доводим пунктиром
+        float dash = inHud ? 8.0f : 30.0f, step = dash * 2.0f;
+        int n = (int)(tail / step) + 1;
+        if (n > 150) n = 150;
+        float part = tail / n;
+        for (int i = 0; i < n; i++) {
+            float a = i * part / tail, b = (i * part + part * 0.55f) / tail;
+            Segment(x + (tgtX - x) * a, y + (tgtY - y) * a, x + (tgtX - x) * b, y + (tgtY - y) * b);
+        }
+    }
 }
 
 // шрифт самой игры
@@ -1086,8 +1101,8 @@ static int fontChoice = 2;   // TextFont в ini: 1 - как часы и день
 static void Text(const char* s, float cx, float y, float height)
 {
     if (!FontScale || !FontStyle || !FontColor || !FontPrint) return;
-    uint16_t w[24]; int n = 0;
-    while (s[n] && n < 23) { w[n] = (uint8_t)s[n]; n++; }
+    uint16_t w[48]; int n = 0;
+    while (s[n] && n < 47) { w[n] = (uint8_t)s[n]; n++; }
     w[n] = 0;
     uint32_t white = 0xFFFFFFFFu, black = 0xFF000000u;
     FontStyle(fontChoice == 2 ? 1 : fontChoice == 3 ? 2 : 3);
@@ -1114,8 +1129,8 @@ static void DrawDistance()
     inHud = true;
     bool frame = GetFrame(f);
     inHud = false;
-    if (!frame || (!hasTarget && !recording)) return;
-    char s[24] = "";
+    if (!frame || !hasTarget) return;
+    char s[48] = "";
     if (hasTarget) {
         float d = 0, x = meX, y = meY;
         for (int i = Ahead(); i < routeN; i++) { d += Dist(x, y, nodes[route[i]].x, nodes[route[i]].y); x = nodes[route[i]].x; y = nodes[route[i]].y; }
@@ -1123,10 +1138,6 @@ static void DrawDistance()
         if (gpsState != 1) strcpy(s, "E1");                       // дороги не прочитались
         else if (d >= 1000) snprintf(s, sizeof(s), "%.2f km", d / 1000);
         else snprintf(s, sizeof(s), "%d m", (int)d);
-    }
-    if (recording) {   // идёт запись: число точек рядом с расстоянием
-        int n = (int)strlen(s);
-        snprintf(s + n, sizeof(s) - n, "%sREC %d", n ? "  " : "", recN);
     }
     Text(s, WideX(f, f.cx), f.cy + f.ry * FLAT + f.ry * 0.12f, f.ry * 0.28f * 0.975f);
 }
@@ -1195,7 +1206,7 @@ extern "C" void OnAllModsLoaded()
     if (active && utils) utils->AddClickableItem(5 /* Mods Settings */, "Radar Shape", SHAPE, 0, 2, shapeNames, ShapeChanged);
     if (active && utils && ToRadar) {
         snprintf(recPath, sizeof(recPath), "%s/radar3d_roads.txt", aml->GetConfigPath());
-        recording = cfg->Bind("Record", 1)->GetInt() != 0;   // по умолчанию On
+        recording = cfg->Bind("Record", 0)->GetInt() != 0;   // по умолчанию Off
         if (recording) LoadRecorded();
         cfg->Save();
         utils->AddClickableItem(5, "Record Road", recording ? 1 : 0, 0, 1, recNames, RecordChanged);
