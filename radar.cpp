@@ -1,4 +1,4 @@
-// Radar3D 6.8: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 6.9: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 6.8, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 6.9, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -352,6 +352,28 @@ static bool IsHorizon(const Frame& f, float cx, float cy, float w, float h)
         && w > 1.6f * f.rx && w < 2.8f * f.rx && h > 1.6f * f.ry && h < 2.8f * f.ry;
 }
 
+// Зелёную землю игра рисует сама и всегда ровно. Ловим её, не даём нарисовать
+// и запоминаем цвет и высоту (тангаж), чтобы нарисовать повёрнутой вместе с белой линией.
+static float groundOff = 0;        // насколько край земли ниже центра радара
+static uint32_t groundColor = 0;
+static int groundAge = 100;        // сколько кадров назад видели землю
+static bool TakeGround(float x1, float y1, float x2, float y2, uint32_t c)
+{
+    int r = c & 255, g = (c >> 8) & 255, b = (c >> 16) & 255, a = c >> 24;
+    if (!inHud || inBlips || !a || g < 60 || g < r + 30 || g < b + 30) return false;
+    Frame f;
+    if (!GetFrame(f)) return false;
+    float l = x1 < x2 ? x1 : x2, rt = x1 < x2 ? x2 : x1, t = y1 < y2 ? y1 : y2, bt = y1 < y2 ? y2 : y1;
+    float right = WideX(f, f.cx + f.rx), h = f.ry * FLAT;
+    // только большая заливка внутри радара, доходящая до нижней части
+    if (rt - l < 0.7f * f.rx || l > right || rt < f.cx - f.rx) return false;
+    if (bt < f.cy + 0.6f * h || t > f.cy + 1.2f * h || t < f.cy - 1.2f * h) return false;
+    groundOff = t - f.cy;
+    groundColor = c;
+    groundAge = 0;
+    return true;
+}
+
 static void Horizon(const Frame& f, float ax, float ay, float bx, float by)
 {
     float al = __builtin_sqrtf(ax*ax + ay*ay), bl = __builtin_sqrtf(bx*bx + by*by);
@@ -371,27 +393,34 @@ static void Horizon(const Frame& f, float ax, float ay, float bx, float by)
         }
     }
 
+    // линия и земля смещаются вверх-вниз вместе (тангаж) и крутятся вместе (крен)
+    bool ground = groundAge <= 1;
+    float off = ground ? groundOff : 0, lim = 0.7f * f.ry * FLAT;
+    if (off > lim) off = lim;
+    if (off < -lim) off = -lim;
+    float ox = mx + bx * off, oy = my + by * off;
+
     // часть рамки ниже линии горизонта
     int n = 0;
     for (int i = 0; i < sides; i++) {
         Pt p = box[i], q = box[(i + 1) % sides];
-        float dp = (p.x - mx) * bx + (p.y - my) * by, dq = (q.x - mx) * bx + (q.y - my) * by;
+        float dp = (p.x - ox) * bx + (p.y - oy) * by, dq = (q.x - ox) * bx + (q.y - oy) * by;
         if (dp >= 0) part[n++] = p;
         if ((dp >= 0) != (dq >= 0)) {
             float k = dp / (dp - dq);
             part[n++] = { p.x + (q.x - p.x) * k, p.y + (q.y - p.y) * k, 0, 0 };
         }
     }
-    uint32_t dark = 0x60000000u, white = 0xFFFFFFFFu;
+    uint32_t fill = ground ? groundColor : 0x60000000u, white = 0xFFFFFFFFu;
     for (int i = 1; i + 1 < n; i++)
-        Poly(part[0].x, part[0].y, part[i].x, part[i].y, part[0].x, part[0].y, part[i+1].x, part[i+1].y, &dark);
+        Poly(part[0].x, part[0].y, part[i].x, part[i].y, part[0].x, part[0].y, part[i+1].x, part[i+1].y, &fill);
 
     // белая линия с "уголком" в центре, обрезанная по рамке
     float R = f.rx * WIDE * 1.5f, c = f.rx * 0.22f, th = f.ry * 0.025f;
     float line[5][2] = { {-R,0}, {-c,0}, {0,-c}, {c,0}, {R,0} };
     for (int i = 0; i < 4; i++) {
-        float x0 = mx + ax*line[i][0] + bx*line[i][1],   y0 = my + ay*line[i][0] + by*line[i][1];
-        float x1 = mx + ax*line[i+1][0] + bx*line[i+1][1], y1 = my + ay*line[i+1][0] + by*line[i+1][1];
+        float x0 = ox + ax*line[i][0] + bx*line[i][1],   y0 = oy + ay*line[i][0] + by*line[i][1];
+        float x1 = ox + ax*line[i+1][0] + bx*line[i+1][1], y1 = oy + ay*line[i+1][0] + by*line[i+1][1];
         float dx = x1 - x0, dy = y1 - y0, k0 = 0, k1 = 1;
         float pp[4] = { -dx, dx, -dy, dy }, qq[4] = { x0 - l, r - x0, y0 - t, b - y0 };
         bool out = false;
@@ -417,6 +446,8 @@ static void Horizon(const Frame& f, float ax, float ay, float bx, float by)
 static void (*Quad_orig)(void*, float, float, float, float, float, float, float, float, const uint32_t*);
 static void Quad_hook(void* s, float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, const uint32_t* col)
 {
+    // ровный четырёхугольник зелёного цвета - это земля
+    if (col && Abs(y1 - y2) < 1 && Abs(y3 - y4) < 1 && TakeGround(x1, y1, x4, y4, *col)) return;
     Frame f;
     if (inHud && !inBlips && GetFrame(f)) {
         float ax = x2 - x1, ay = y2 - y1, bx = x1 - x3, by = y1 - y3;   // вниз: от верхнего угла к нижнему
@@ -433,6 +464,7 @@ static void Quad_hook(void* s, float x1, float y1, float x2, float y2, float x3,
 static void (*Bar_orig)(const Rect*, const uint32_t*);
 static void Bar_hook(const Rect* in, const uint32_t* col)
 {
+    if (col && TakeGround(in->x1, in->y1, in->x2, in->y2, *col)) return;
     Frame f;
     if (inHud && !inBlips && WIDE > 1.0f && GetFrame(f)) {
         float u = ((in->x1 + in->x2) / 2 - f.cx) / f.rx, v = ((in->y1 + in->y2) / 2 - f.cy) / f.ry;
@@ -447,12 +479,20 @@ static void Bar_hook(const Rect* in, const uint32_t* col)
     Bar_orig(in, col);
 }
 
+// землю игра может рисовать и многоугольником
+static void Poly_hook(float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, const uint32_t* col)
+{
+    if (col && Abs(y1 - y2) < 1 && Abs(y3 - y4) < 1 && TakeGround(x1, y1, x4, y4, *col)) return;
+    Poly(x1, y1, x2, y2, x3, y3, x4, y4, col);   // после хука Poly - это оригинал
+}
+
 // картинки-значки и четыре четверти рамки радара
 static void (*Rect_orig)(void*, const Rect*, const uint32_t*);
 static void Rect_hook(void* s, const Rect* in, const uint32_t* col)
 {
     Frame f;
     bool menuIcon = !inHud && spriteScale > 0;
+    if (spriteScale == 0 && col && TakeGround(in->x1, in->y1, in->x2, in->y2, *col)) return;
     if (!menuIcon && (!inHud || !GetFrame(f))) { Rect_orig(s, in, col); return; }
     Rect r = *in;
     if (spriteScale == 0 && inHud && !inBlips
@@ -1292,6 +1332,7 @@ static void (*Hud_orig)();
 static void Hud_hook()
 {
     UpdateTilt();
+    if (groundAge < 100) groundAge++;
     if (Poly && ToRadar) UpdateGps(true);
 
     iconSeen = false;
@@ -1410,6 +1451,7 @@ ON_MOD_LOAD()
     SYM(FontPrint,  "_ZN5CFont11PrintStringEffPt");
     SYM(FontHeight, "_ZN5CFont9GetHeightEb");
     SYM(FontRender, "_ZN5CFont16RenderFontBufferEv");
+    HOOK("_ZN9CSprite2d13Draw2DPolygonEffffffffRK5CRGBA", Poly_hook, Poly);
     HOOK("_ZN6CRadar9DrawBlipsEf", Blips_hook, Blips_orig);
     HOOK("_ZN9CSprite2d4DrawERK5CRectRK5CRGBA", Rect_hook, Rect_orig);
     HOOK("_ZN4CHud9DrawRadarEv", Hud_hook, Hud_orig);
