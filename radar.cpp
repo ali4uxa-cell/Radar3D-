@@ -1,4 +1,4 @@
-// Radar3D 6.6: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 6.8: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 6.6, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 6.8, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -345,8 +345,7 @@ struct Rect { float x1, y1, x2, y2; };
 
 static float Abs(float a) { return a < 0 ? -a : a; }
 
-// Авиагоризонт самолёта. Картинка игры круглая, поэтому для квадрата и прямоугольника
-// рисуем свой. (ax, ay) - вправо вдоль горизонта, (bx, by) - вниз, к земле.
+// Авиагоризонт самолёта: свой для всех трёх форм. (ax, ay) - вправо вдоль горизонта, (bx, by) - вниз, к земле.
 static bool IsHorizon(const Frame& f, float cx, float cy, float w, float h)
 {
     return Abs(cx - f.cx) < 0.15f * f.rx && Abs(cy - f.cy) < 0.15f * f.ry
@@ -361,12 +360,21 @@ static void Horizon(const Frame& f, float ax, float ay, float bx, float by)
 
     float l = f.cx - f.rx, r = WideX(f, f.cx + f.rx), t = f.cy - f.ry * FLAT, b = f.cy + f.ry * FLAT;
     float mx = (l + r) / 2, my = f.cy;
-    Pt box[4] = { {l,t,0,0}, {r,t,0,0}, {r,b,0,0}, {l,b,0,0} }, part[8];
+    // контур рамки: 4 угла или многоугольник по кругу
+    Pt box[ROUND_SIDES] = { {l,t,0,0}, {r,t,0,0}, {r,b,0,0}, {l,b,0,0} }, part[ROUND_SIDES + 2];
+    int sides = 4;
+    if (SHAPE == 0) {
+        sides = ROUND_SIDES;
+        for (int i = 0; i < sides; i++) {
+            float a = 6.2831853f * i / sides;
+            box[i] = { mx + f.rx * __builtin_cosf(a), my + f.ry * __builtin_sinf(a), 0, 0 };
+        }
+    }
 
     // часть рамки ниже линии горизонта
     int n = 0;
-    for (int i = 0; i < 4; i++) {
-        Pt p = box[i], q = box[(i + 1) % 4];
+    for (int i = 0; i < sides; i++) {
+        Pt p = box[i], q = box[(i + 1) % sides];
         float dp = (p.x - mx) * bx + (p.y - my) * by, dq = (q.x - mx) * bx + (q.y - my) * by;
         if (dp >= 0) part[n++] = p;
         if ((dp >= 0) != (dq >= 0)) {
@@ -392,19 +400,26 @@ static void Horizon(const Frame& f, float ax, float ay, float bx, float by)
             float k = qq[e] / pp[e];
             if (pp[e] < 0) { if (k > k0) k0 = k; } else if (k < k1) k1 = k;
         }
+        if (SHAPE == 0) {                       // у круга режем по окружности
+            float px = (x0 - mx) / f.rx, py = (y0 - my) / f.ry, ux = dx / f.rx, uy = dy / f.ry;
+            float A = ux*ux + uy*uy, B = px*ux + py*uy, D = B*B - A * (px*px + py*py - 0.96f);
+            if (A < 1e-9f || D <= 0) continue;
+            float root = __builtin_sqrtf(D), c0 = (-B - root) / A, c1 = (-B + root) / A;
+            out = false; k0 = c0 > 0 ? c0 : 0; k1 = c1 < 1 ? c1 : 1;
+        }
         if (out || k0 >= k1) continue;
         float sx = x0 + dx*k0, sy = y0 + dy*k0, ex = x0 + dx*k1, ey = y0 + dy*k1;
         Poly(sx - bx*th, sy - by*th, ex - bx*th, ey - by*th, sx + bx*th, sy + by*th, ex + bx*th, ey + by*th, &white);
     }
 }
 
-// повёрнутая картинка по четырём углам: 1 - верх-лево, 2 - верх-право, 3 - низ-лево
+// повёрнутая картинка по четырём углам: 1 - низ-лево, 2 - низ-право, 3 - верх-лево
 static void (*Quad_orig)(void*, float, float, float, float, float, float, float, float, const uint32_t*);
 static void Quad_hook(void* s, float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, const uint32_t* col)
 {
     Frame f;
-    if (inHud && !inBlips && SHAPE != 0 && GetFrame(f)) {
-        float ax = x2 - x1, ay = y2 - y1, bx = x3 - x1, by = y3 - y1;
+    if (inHud && !inBlips && GetFrame(f)) {
+        float ax = x2 - x1, ay = y2 - y1, bx = x1 - x3, by = y1 - y3;   // вниз: от верхнего угла к нижнему
         if (IsHorizon(f, (x1+x2+x3+x4) / 4, (y1+y2+y3+y4) / 4,
                       __builtin_sqrtf(ax*ax + ay*ay), __builtin_sqrtf(bx*bx + by*by))) {
             Horizon(f, ax, ay, bx, by);
@@ -440,7 +455,7 @@ static void Rect_hook(void* s, const Rect* in, const uint32_t* col)
     bool menuIcon = !inHud && spriteScale > 0;
     if (!menuIcon && (!inHud || !GetFrame(f))) { Rect_orig(s, in, col); return; }
     Rect r = *in;
-    if (spriteScale == 0 && inHud && !inBlips && SHAPE != 0
+    if (spriteScale == 0 && inHud && !inBlips
         && IsHorizon(f, (r.x1 + r.x2) / 2, (r.y1 + r.y2) / 2, Abs(r.x2 - r.x1), Abs(r.y2 - r.y1))) {
         Horizon(f, 1, 0, 0, 1);
         return;
@@ -946,7 +961,16 @@ static int Ahead()
         float ny = i + 1 < routeN ? nodes[route[i + 1]].y : tgtY;
         float t = 0, side = 1e9f;
         if (i + 1 < routeN) side = ToPart(i, t);
-        bool passed = d < 7.0f || (t > 0 && side < 30.0f) ||
+        else {          // у последней точки дороги следующий кусок - прямая до метки
+            float dx = tgtX - n.x, dy = tgtY - n.y, len = dx*dx + dy*dy;
+            t = len > 0 ? ((meX - n.x) * dx + (meY - n.y) * dy) / len : 0;
+            if (t > 1) t = 1;
+            if (t > 0) side = Dist(meX, meY, n.x + dx * t, n.y + dy * t);
+        }
+        // проехали точку по ходу дороги, которая к ней ведёт (широкая дорога, дальняя полоса)
+        float px = i > 0 ? nodes[route[i - 1]].x : fromX, py = i > 0 ? nodes[route[i - 1]].y : fromY;
+        bool beyond = d < 30.0f && (meX - n.x) * (n.x - px) + (meY - n.y) * (n.y - py) > 0;
+        bool passed = d < 7.0f || (t > 0 && side < 30.0f) || beyond ||
                       (moving && d < 35.0f && (n.x - meX) * v[0] + (n.y - meY) * v[1] < 0 &&
                                                (nx - meX) * v[0] + (ny - meY) * v[1] > 0);
         if (!passed) break;
