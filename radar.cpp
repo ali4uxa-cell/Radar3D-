@@ -1,4 +1,4 @@
-// Radar3D 6.4: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
+// Radar3D 6.6: наклон миникарты и свой GPS. GTA SA 2.00, 32 бита
 #include <mod/amlmod.h>
 #include <mod/config.h>
 #include <stdint.h>
@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-MYMODCFG(my.gtasa.radar3d, Radar3D, 6.4, Me)
+MYMODCFG(my.gtasa.radar3d, Radar3D, 6.6, Me)
 NEEDGAME(com.rockstargames.gtasa)
 
 #define BASE_TILT 0.30f   // наклон, когда стоим: 0 - нет
@@ -70,6 +70,19 @@ static void SetShape(int v)
     WIDE = SHAPE == 2 ? rectWidth : 1.0f;
     FLAT = SHAPE == 2 ? RECT_FLAT : 1.0f;
 }
+// Игра сама обрезает карту круглой маской. Шаг угла этой маски: pi/2 - круг,
+// 0 - маски нет, углы видны. Раньше это делал libRadarShape.so (GTA SA 2.00, 32 бита).
+static uintptr_t maskStep = 0;
+static void ApplyMask()
+{
+    if (!maskStep) return;
+    float* p = (float*)maskStep;
+    // другое число по этому адресу - другая версия игры, не трогаем
+    if (!(*p == 0.0f || (*p > 1.56f && *p < 1.58f))) return;
+    aml->Unprot(maskStep, sizeof(float));
+    *p = SHAPE == 0 ? 1.5707964f : 0.0f;
+}
+
 static float WideX(const Frame& f, float x) { return f.cx + (WIDE - 1.0f) * f.rx + (x - f.cx) * WIDE; }
 
 // игрок остаётся в центре, даль (верх) сужается, ближнее (низ) растягивается
@@ -275,6 +288,11 @@ static float TiltIcon(float& x, float& y)
     float k = ku > kv ? ku : kv;
     if (SHAPE == 0) k = __builtin_sqrtf(ku*ku + kv*kv);
     if (k > 1 || (SHAPE == 0 && edge && k > 0.1f)) { x = mid + (x - mid) / k; y = f.cy + (y - f.cy) / k; }
+    // у квадрата и прямоугольника значки на левой стороне (N, Z) не режутся краем экрана
+    if (SHAPE != 0) {
+        float left = f.cx - f.rx + 0.10f * f.rx;
+        if (x < left) x = left;
+    }
     return Depth(f, y);
 }
 
@@ -327,6 +345,93 @@ struct Rect { float x1, y1, x2, y2; };
 
 static float Abs(float a) { return a < 0 ? -a : a; }
 
+// Авиагоризонт самолёта. Картинка игры круглая, поэтому для квадрата и прямоугольника
+// рисуем свой. (ax, ay) - вправо вдоль горизонта, (bx, by) - вниз, к земле.
+static bool IsHorizon(const Frame& f, float cx, float cy, float w, float h)
+{
+    return Abs(cx - f.cx) < 0.15f * f.rx && Abs(cy - f.cy) < 0.15f * f.ry
+        && w > 1.6f * f.rx && w < 2.8f * f.rx && h > 1.6f * f.ry && h < 2.8f * f.ry;
+}
+
+static void Horizon(const Frame& f, float ax, float ay, float bx, float by)
+{
+    float al = __builtin_sqrtf(ax*ax + ay*ay), bl = __builtin_sqrtf(bx*bx + by*by);
+    if (!Poly || al < 1 || bl < 1) return;
+    ax /= al; ay /= al; bx /= bl; by /= bl;
+
+    float l = f.cx - f.rx, r = WideX(f, f.cx + f.rx), t = f.cy - f.ry * FLAT, b = f.cy + f.ry * FLAT;
+    float mx = (l + r) / 2, my = f.cy;
+    Pt box[4] = { {l,t,0,0}, {r,t,0,0}, {r,b,0,0}, {l,b,0,0} }, part[8];
+
+    // часть рамки ниже линии горизонта
+    int n = 0;
+    for (int i = 0; i < 4; i++) {
+        Pt p = box[i], q = box[(i + 1) % 4];
+        float dp = (p.x - mx) * bx + (p.y - my) * by, dq = (q.x - mx) * bx + (q.y - my) * by;
+        if (dp >= 0) part[n++] = p;
+        if ((dp >= 0) != (dq >= 0)) {
+            float k = dp / (dp - dq);
+            part[n++] = { p.x + (q.x - p.x) * k, p.y + (q.y - p.y) * k, 0, 0 };
+        }
+    }
+    uint32_t dark = 0x60000000u, white = 0xFFFFFFFFu;
+    for (int i = 1; i + 1 < n; i++)
+        Poly(part[0].x, part[0].y, part[i].x, part[i].y, part[0].x, part[0].y, part[i+1].x, part[i+1].y, &dark);
+
+    // белая линия с "уголком" в центре, обрезанная по рамке
+    float R = f.rx * WIDE * 1.5f, c = f.rx * 0.22f, th = f.ry * 0.025f;
+    float line[5][2] = { {-R,0}, {-c,0}, {0,-c}, {c,0}, {R,0} };
+    for (int i = 0; i < 4; i++) {
+        float x0 = mx + ax*line[i][0] + bx*line[i][1],   y0 = my + ay*line[i][0] + by*line[i][1];
+        float x1 = mx + ax*line[i+1][0] + bx*line[i+1][1], y1 = my + ay*line[i+1][0] + by*line[i+1][1];
+        float dx = x1 - x0, dy = y1 - y0, k0 = 0, k1 = 1;
+        float pp[4] = { -dx, dx, -dy, dy }, qq[4] = { x0 - l, r - x0, y0 - t, b - y0 };
+        bool out = false;
+        for (int e = 0; e < 4; e++) {
+            if (pp[e] == 0) { if (qq[e] < 0) out = true; continue; }
+            float k = qq[e] / pp[e];
+            if (pp[e] < 0) { if (k > k0) k0 = k; } else if (k < k1) k1 = k;
+        }
+        if (out || k0 >= k1) continue;
+        float sx = x0 + dx*k0, sy = y0 + dy*k0, ex = x0 + dx*k1, ey = y0 + dy*k1;
+        Poly(sx - bx*th, sy - by*th, ex - bx*th, ey - by*th, sx + bx*th, sy + by*th, ex + bx*th, ey + by*th, &white);
+    }
+}
+
+// повёрнутая картинка по четырём углам: 1 - верх-лево, 2 - верх-право, 3 - низ-лево
+static void (*Quad_orig)(void*, float, float, float, float, float, float, float, float, const uint32_t*);
+static void Quad_hook(void* s, float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, const uint32_t* col)
+{
+    Frame f;
+    if (inHud && !inBlips && SHAPE != 0 && GetFrame(f)) {
+        float ax = x2 - x1, ay = y2 - y1, bx = x3 - x1, by = y3 - y1;
+        if (IsHorizon(f, (x1+x2+x3+x4) / 4, (y1+y2+y3+y4) / 4,
+                      __builtin_sqrtf(ax*ax + ay*ay), __builtin_sqrtf(bx*bx + by*by))) {
+            Horizon(f, ax, ay, bx, by);
+            return;
+        }
+    }
+    Quad_orig(s, x1, y1, x2, y2, x3, y3, x4, y4, col);
+}
+
+// шкала высоты стоит справа от радара: отодвигаем её за широкую рамку
+static void (*Bar_orig)(const Rect*, const uint32_t*);
+static void Bar_hook(const Rect* in, const uint32_t* col)
+{
+    Frame f;
+    if (inHud && !inBlips && WIDE > 1.0f && GetFrame(f)) {
+        float u = ((in->x1 + in->x2) / 2 - f.cx) / f.rx, v = ((in->y1 + in->y2) / 2 - f.cy) / f.ry;
+        if (u > 1.05f && u < 1.7f && Abs(v) < 1.2f && Abs(in->x2 - in->x1) < 0.4f * f.rx) {
+            Rect r = *in;
+            float shift = 2 * (WIDE - 1.0f) * f.rx;
+            r.x1 += shift; r.x2 += shift;
+            Bar_orig(&r, col);
+            return;
+        }
+    }
+    Bar_orig(in, col);
+}
+
 // картинки-значки и четыре четверти рамки радара
 static void (*Rect_orig)(void*, const Rect*, const uint32_t*);
 static void Rect_hook(void* s, const Rect* in, const uint32_t* col)
@@ -335,6 +440,11 @@ static void Rect_hook(void* s, const Rect* in, const uint32_t* col)
     bool menuIcon = !inHud && spriteScale > 0;
     if (!menuIcon && (!inHud || !GetFrame(f))) { Rect_orig(s, in, col); return; }
     Rect r = *in;
+    if (spriteScale == 0 && inHud && !inBlips && SHAPE != 0
+        && IsHorizon(f, (r.x1 + r.x2) / 2, (r.y1 + r.y2) / 2, Abs(r.x2 - r.x1), Abs(r.y2 - r.y1))) {
+        Horizon(f, 1, 0, 0, 1);
+        return;
+    }
     if (spriteScale > 0) {
         float mx = (r.x1 + r.x2) / 2, my = (r.y1 + r.y2) / 2;
         r.x1 = mx + (r.x1 - mx) * spriteScale; r.x2 = mx + (r.x2 - mx) * spriteScale;
@@ -1181,6 +1291,7 @@ static const char* shapeNames[] = { "Circle", "Square", "Rectangle" };
 static void ShapeChanged(int, int v, void*)
 {
     SetShape(v);
+    ApplyMask();
     cfg->Bind("Shape", 2)->SetInt(SHAPE);
     cfg->Save();
 }
@@ -1278,11 +1389,15 @@ ON_MOD_LOAD()
     HOOK("_ZN6CRadar9DrawBlipsEf", Blips_hook, Blips_orig);
     HOOK("_ZN9CSprite2d4DrawERK5CRectRK5CRGBA", Rect_hook, Rect_orig);
     HOOK("_ZN4CHud9DrawRadarEv", Hud_hook, Hud_orig);
+    HOOK("_ZN9CSprite2d4DrawEffffffffRK5CRGBA", Quad_hook, Quad_orig);
+    HOOK("_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA", Bar_hook, Bar_orig);
     HOOK("_ZN6CRadar16DrawRadarSectionEiii", Section_hook, Section_orig);
     HOOK("_ZN6CRadar15DrawAreaOnRadarERK5CRectRK5CRGBAb", Area_hook, Area_orig);
     HOOK("_ZN6CRadar13ClipRadarPolyEP9CVector2DPKS0_", Clip_hook, Clip_orig);
     // SetVertices не патчим, а подменяем ссылку на неё
     uintptr_t base = aml->GetLib("libGTASA.so");
+    if (base) maskStep = base + 0x4444C0;
+    ApplyMask();
     if (base) aml->HookPLT((void*)(base + 0x66E654), (void*)Verts_hook, (void**)&Verts_orig);
     if (base) aml->HookPLT((void*)(base + 0x67053C), (void*)Draw_hook, (void**)&Draw_orig);
     HOOK("_ZN6CRadar15DrawRadarSpriteEtffh", Sprite_hook, Sprite_orig);
